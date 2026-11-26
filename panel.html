@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light">
+  <title>Shadowing Timer</title>
+  <link rel="stylesheet" href="panel.css">
+</head>
+<body>
+  <div class="app">
+    <header class="app-header">
+      <div class="brand">
+        <span class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="13" r="8"></circle>
+            <path d="M12 9v4l2.4 1.8"></path>
+            <path d="M9.5 2.5h5"></path>
+          </svg>
+        </span>
+        <div class="brand-text">
+          <h1>Shadowing</h1>
+          <p>Practice log</p>
+        </div>
+      </div>
+    </header>
+
+    <main class="app-main">
+      <section class="card timer-card" id="timerCard" data-status="idle" aria-labelledby="timerHeading">
+        <h2 class="sr-only" id="timerHeading">Shadowing timer</h2>
+
+        <div class="timer-ring-wrap">
+          <svg class="timer-ring" viewBox="0 0 200 200" aria-hidden="true">
+            <circle class="ring-track" cx="100" cy="100" r="88"></circle>
+            <circle class="ring-progress" id="ringProgress" cx="100" cy="100" r="88"></circle>
+          </svg>
+          <div class="timer-center">
+            <div class="timer-time" id="timerTime" role="timer" aria-live="off">30:00</div>
+            <div class="timer-label" id="timerLabel">Ready to shadow</div>
+          </div>
+        </div>
+
+        <div class="duration-row" id="durationRow" role="group" aria-label="Session length">
+          <button type="button" class="chip active" data-minutes="30" aria-pressed="true">30 min</button>
+          <button type="button" class="chip" data-minutes="60" aria-pressed="false">1 hour</button>
+        </div>
+
+        <div class="controls">
+          <button type="button" class="btn btn-primary" id="startBtn">Start session</button>
+          <button type="button" class="btn btn-primary hidden" id="resumeBtn">Resume</button>
+          <button type="button" class="btn btn-secondary hidden" id="pauseBtn">Pause</button>
+          <button type="button" class="btn btn-ghost hidden" id="stopBtn">Stop &amp; save</button>
+        </div>
+
+        <div class="video-card" id="videoCard">
+          <div class="video-thumb">
+            <img id="videoThumb" alt="" hidden>
+            <div class="video-thumb-fallback" id="videoThumbFallback" aria-hidden="true">▶</div>
+          </div>
+          <div class="video-meta">
+            <div class="video-card-label" id="videoCardLabel">Video</div>
+            <div class="video-title" id="videoTitle">No YouTube video detected</div>
+            <div class="video-channel">
+              <span class="avatar" id="videoAvatarWrap">
+                <img id="videoAvatar" alt="" hidden>
+                <span class="avatar-fallback" id="videoAvatarFallback" aria-hidden="true"></span>
+              </span>
+              <span id="videoChannel">Open a YouTube video in this tab</span>
+            </div>
+          </div>
+          <button type="button" class="icon-btn" id="refreshPreviewBtn" title="Refresh video from the active tab" aria-label="Refresh video from the active tab">↻</button>
+        </div>
+
+        <p class="hint" id="timerHint" aria-live="polite"></p>
+      </section>
+
+      <section class="stats" aria-label="Practice totals">
+        <div class="stat">
+          <span class="stat-value" id="statTotal">0m</span>
+          <span class="stat-label">practiced</span>
+        </div>
+        <div class="stat">
+          <span class="stat-value" id="statStreak">0</span>
+          <span class="stat-label">day streak</span>
+        </div>
+        <div class="stat">
+          <span class="stat-value" id="statSessions">0</span>
+          <span class="stat-label">sessions</span>
+        </div>
+      </section>
+
+      <section class="card heatmap-card" aria-labelledby="heatmapHeading">
+        <div class="section-head">
+          <h2 id="heatmapHeading">Activity</h2>
+          <div class="range-toggle" role="group" aria-label="Heatmap range">
+            <button type="button" class="range-btn active" data-range="6" aria-pressed="true">6M</button>
+            <button type="button" class="range-btn" data-range="12" aria-pressed="false">1Y</button>
+          </div>
+        </div>
+
+        <div class="heatmap-scroll" id="heatmapScroll">
+          <div class="heatmap" id="heatmap">
+            <div class="hm-months" id="heatmapMonths" aria-hidden="true"></div>
+            <div class="hm-body">
+              <div class="hm-weekdays" aria-hidden="true">
+                <span></span>
+                <span>Mon</span>
+                <span></span>
+                <span>Wed</span>
+                <span></span>
+                <span>Fri</span>
+                <span></span>
+              </div>
+              <div class="hm-grid" id="heatmapGrid" role="grid" aria-label="Daily shadowing activity"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="heatmap-foot">
+          <span class="heatmap-summary" id="heatmapSummary"></span>
+          <span class="legend" aria-hidden="true">
+            Less
+            <i class="l0"></i><i class="l1"></i><i class="l2"></i><i class="l3"></i><i class="l4"></i><i class="l5"></i>
+            More
+          </span>
+        </div>
+      </section>
+
+      <section class="card history-card" aria-labelledby="historyHeading">
+        <div class="section-head">
+          <h2 id="historyHeading">History</h2>
+          <span class="section-meta" id="historyCount"></span>
+        </div>
+        <div class="history-list" id="historyList"></div>
+        <button type="button" class="btn btn-ghost hidden" id="loadMoreBtn">Load more</button>
+      </section>
+    </main>
+
+    <footer class="app-footer">
+      <span>Stored locally on this device</span>
+      <span class="footer-actions">
+        <button type="button" class="link-btn" id="exportBtn">Export</button>
+        <span class="footer-sep" aria-hidden="true">·</span>
+        <button type="button" class="link-btn" id="importBtn">Import</button>
+      </span>
+      <input type="file" id="importFile" accept="application/json,.json" hidden>
+    </footer>
+  </div>
+
+  <div class="tooltip" id="tooltip" role="tooltip" hidden></div>
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <dialog class="dialog" id="confirmDialog">
+    <form method="dialog" class="dialog-inner">
+      <h2 class="dialog-title">Confirm</h2>
+      <p class="dialog-message"></p>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="btn btn-ghost dialog-cancel">Cancel</button>
+        <button type="submit" value="ok" class="btn btn-danger dialog-ok">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="common.js"></script>
+  <script src="db.js"></script>
+  <script src="panel.js"></script>
+</body>
+</html>
