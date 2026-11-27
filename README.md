@@ -6,9 +6,10 @@ practiced with. Everything stays on your machine — no account, no backend.
 
 ## Features
 
-- **Circular timer** with 30-minute and 1-hour presets, pause/resume and a
-  "Stop & save" action. The timer keeps running when the panel is closed or the
-  browser restarts.
+- **Daily goal timer** with 30-minute and 1-hour goals, pause/resume and a
+  "Stop & save" action. Each new session starts from what is left of today's
+  goal; once it is reached, extra practice runs as an open-ended stopwatch.
+  The timer keeps running when the panel is closed or the browser restarts.
 - **Automatic video capture** from the active YouTube tab: title, channel,
   channel avatar, thumbnail and a stable channel ID. Images are downloaded and
   stored locally.
@@ -36,13 +37,16 @@ No build step is needed; the extension runs directly from these files.
 ## Usage
 
 1. Open a YouTube video (watch, Shorts or live).
-2. Open the side panel, pick **30 min** or **1 hour**, and press **Start session**.
-   The video currently in the active tab is shown under the timer and attached
-   automatically. Press `↻` if you opened the video after the panel.
+2. Open the side panel, pick a **30 min** or **1 hour daily goal**, and press
+   **Start session**. The timer starts from what is left of today's goal (for
+   example, 40 minutes after 20 minutes of practice). The video currently in the
+   active tab is shown under the timer and attached automatically. Press `↻` if
+   you opened the video after the panel.
 3. Pause/resume as needed; paused time does not count toward the session.
-4. When the timer ends you get a notification and the session is saved.
+4. When the goal countdown ends you get a notification and the session is saved.
    Pressing **Stop & save** early also saves the elapsed time, as long as the
-   session lasted at least one minute.
+   session lasted at least one minute. Once the goal is reached, **Start extra
+   session** runs an open-ended stopwatch for any bonus practice.
 5. Review the heatmap and history below the timer.
 
 Sessions started without a YouTube video are allowed; they will be listed
@@ -56,7 +60,7 @@ without video details.
   - `sessions` — one record per timer run (start/end, duration, local date key).
 - **`chrome.storage.local`**:
   - `timer` — the current timer state (timestamp based, survives restarts).
-  - `prefs` — the last chosen duration and heatmap range.
+  - `prefs` — the daily goal and heatmap range.
 
 Images are stored as blobs, not URLs. Thumbnails are saved at the highest
 resolution YouTube offers (usually 1280×720, around 30 KB) with a 480×360
@@ -105,6 +109,9 @@ thumbnails/avatars (`ytimg.com`, `ggpht.com`, `googleusercontent.com`).
 - Chrome/Chromium **114 or newer** is required for the side panel API.
 - A session is attributed to the local date on which it **started**; a session
   crossing midnight counts on the start day.
+- The daily goal is the total of the current local day's saved sessions and
+  resets at midnight. Sessions under one minute are not saved and do not reduce
+  the remaining goal.
 - If Chrome is closed when a timer ends, the session is finalised the next time
   Chrome starts (or when the panel is opened) and the notification appears then.
 - YouTube redesigns its DOM regularly. The page-data route is the primary

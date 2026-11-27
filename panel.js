@@ -9,6 +9,7 @@
 
 const DEFAULT_TIMER = {
   status: 'idle',
+  openEnded: false,
   durationMs: 30 * 60 * 1000,
   sessionStartedAt: null,
   segmentStartedAt: null,
@@ -23,6 +24,7 @@ const DEFAULT_TIMER = {
 
 const RING_RADIUS = 88;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+const MIN_SESSION_MS = 60 * 1000;
 
 const AVATAR_COLORS = [
   '#6366f1', '#8b5cf6', '#ec4899', '#f59e0b', '#10b981',
@@ -72,7 +74,9 @@ const els = {
 };
 
 let timer = { ...DEFAULT_TIMER };
-let selectedMinutes = 30;
+let goalMinutes = 30;
+let todayPracticedMs = 0;
+let todayKey = ShadowingUtil.localDateKey();
 let heatmapRange = 6;
 
 let preview = null;
@@ -217,11 +221,40 @@ function askConfirm(title, message, confirmLabel = 'Confirm') {
 /* Timer state                                                                */
 /* -------------------------------------------------------------------------- */
 
-function remainingMs(state, now = Date.now()) {
+function elapsedMs(state, now = Date.now()) {
   const segment = state.status === 'running' && Number.isFinite(state.segmentStartedAt)
     ? Math.max(0, now - state.segmentStartedAt)
     : 0;
-  return Math.max(0, state.durationMs - state.accumulatedMs - segment);
+  return state.accumulatedMs + segment;
+}
+
+function remainingMs(state, now = Date.now()) {
+  if (state.openEnded) return Infinity;
+  return Math.max(0, state.durationMs - elapsedMs(state, now));
+}
+
+function goalMs() {
+  return goalMinutes * 60000;
+}
+
+function remainingGoalMs() {
+  return Math.max(0, goalMs() - todayPracticedMs);
+}
+
+/** Sums today's saved sessions so the timer can start from what's left of the goal. */
+async function loadTodayPracticedMs() {
+  const key = ShadowingUtil.localDateKey();
+  try {
+    const sessions = await ShadowingDB.getSessionsByDateRange(key, key);
+    todayPracticedMs = sessions.reduce(
+      (sum, session) => sum + (session.durationMs || 0),
+      0
+    );
+  } catch (error) {
+    // Keep the previous value if IndexedDB is unavailable.
+  }
+  todayKey = key;
+  return todayPracticedMs;
 }
 
 async function readTimer() {
@@ -239,11 +272,6 @@ function applyTimerState(next) {
 
   timer = { ...DEFAULT_TIMER, ...(next || {}) };
 
-  if (['running', 'paused', 'completed'].includes(timer.status)) {
-    const minutes = Math.round(timer.durationMs / 60000);
-    if (minutes === 30 || minutes === 60) selectedMinutes = minutes;
-  }
-
   renderTimer();
 
   if (initializing) return;
@@ -254,6 +282,8 @@ function applyTimerState(next) {
 
   if (previousStatus !== 'idle' && timer.status === 'idle') {
     refreshPreview();
+    // A session saved from another panel changes what is left of today's goal.
+    loadTodayPracticedMs().then(renderTimer).catch(() => {});
   }
 
   if (timer.status === 'completed' && !timer.acknowledged) {
@@ -295,6 +325,12 @@ function stopTicking() {
 
 function onTick() {
   if (timer.status !== 'running') return;
+
+  if (timer.openEnded) {
+    updateOpenClock(elapsedMs(timer));
+    return;
+  }
+
   const remaining = remainingMs(timer);
   updateClock(remaining, timer.durationMs);
 
@@ -314,19 +350,26 @@ function updateClock(remaining, duration) {
   els.ringProgress.style.strokeDashoffset = String(RING_CIRCUMFERENCE * (1 - fraction));
 }
 
+function updateOpenClock(elapsed) {
+  els.timerTime.textContent = ShadowingUtil.formatClock(elapsed);
+  // No target to count down to: keep the ring full during extra practice.
+  els.ringProgress.style.strokeDashoffset = '0';
+}
+
 function renderTimer() {
   const status = timer.status;
   const locked = status === 'running' || status === 'paused';
   const unsaved = status === 'completed'
     && timer.lastCompleted
     && !timer.lastCompleted.saved;
+  const goalReached = remainingGoalMs() < MIN_SESSION_MS;
 
   els.timerCard.dataset.status = status;
   els.timerCard.classList.toggle('unsaved', !!unsaved);
 
   els.durationRow.classList.toggle('hidden', locked);
   for (const chip of els.durationChips) {
-    const active = Number(chip.dataset.minutes) === selectedMinutes;
+    const active = Number(chip.dataset.minutes) === goalMinutes;
     chip.classList.toggle('active', active);
     chip.setAttribute('aria-pressed', active ? 'true' : 'false');
     chip.disabled = locked;
@@ -336,21 +379,34 @@ function renderTimer() {
   els.pauseBtn.classList.toggle('hidden', status !== 'running');
   els.resumeBtn.classList.toggle('hidden', status !== 'paused');
   els.stopBtn.classList.toggle('hidden', !locked);
-  els.startBtn.textContent = status === 'completed' ? 'Start another session' : 'Start session';
+  if (status === 'completed') {
+    els.startBtn.textContent = goalReached ? 'Start extra session' : 'Start another session';
+  } else if (goalReached) {
+    els.startBtn.textContent = 'Start extra session';
+  } else {
+    els.startBtn.textContent = 'Start session';
+  }
 
   if (status === 'running' || status === 'paused') {
-    updateClock(remainingMs(timer), timer.durationMs);
-    els.timerLabel.textContent = status === 'paused' ? 'Paused' : 'Shadowing';
+    if (timer.openEnded) {
+      updateOpenClock(elapsedMs(timer));
+      els.timerLabel.textContent = status === 'paused' ? 'Paused' : 'Extra practice';
+    } else {
+      updateClock(remainingMs(timer), timer.durationMs);
+      els.timerLabel.textContent = status === 'paused' ? 'Paused' : 'Shadowing';
+    }
   } else if (status === 'completed') {
     const duration = (timer.lastCompleted && timer.lastCompleted.durationMs) || 0;
     updateClock(duration, timer.durationMs);
     els.timerLabel.textContent = unsaved || !timer.lastCompleted
       ? 'Not saved'
       : 'Session complete';
+  } else if (goalReached) {
+    updateClock(0, goalMs());
+    els.timerLabel.textContent = 'Daily goal reached';
   } else {
-    const duration = selectedMinutes * 60000;
-    updateClock(duration, duration);
-    els.timerLabel.textContent = 'Ready to shadow';
+    updateClock(remainingGoalMs(), goalMs());
+    els.timerLabel.textContent = todayPracticedMs > 0 ? 'Goal remaining' : 'Ready to shadow';
   }
 
   renderVideoCard();
@@ -362,13 +418,17 @@ function renderHint() {
   let text = '';
 
   if (timer.status === 'running') {
-    text = 'Pauses are not counted toward the session.';
+    text = timer.openEnded
+      ? 'Extra practice beyond today’s goal. Pauses are not counted.'
+      : 'Pauses are not counted toward the session.';
   } else if (timer.status === 'paused') {
     text = 'Paused. Resume when you are ready.';
   } else if (timer.status === 'completed') {
     text = timer.lastCompleted && timer.lastCompleted.saved
       ? 'Saved to your history.'
       : 'Sessions shorter than 1 minute are not saved.';
+  } else if (remainingGoalMs() < MIN_SESSION_MS) {
+    text = 'Daily goal reached. Start runs an open-ended extra session.';
   } else if (previewLoading) {
     text = 'Looking for a YouTube video…';
   } else if (preview && preview.video) {
@@ -535,13 +595,17 @@ async function onStart() {
   if (startBusy) return;
   startBusy = true;
 
-  const duration = selectedMinutes * 60000;
   const originalLabel = els.startBtn.textContent;
   els.startBtn.disabled = true;
   els.startBtn.textContent = 'Starting…';
 
   try {
-    let response = await send('timer:start', { durationMs: duration });
+    await loadTodayPracticedMs();
+    const remaining = remainingGoalMs();
+    const openEnded = remaining < MIN_SESSION_MS;
+    const payload = openEnded ? { openEnded: true } : { durationMs: remaining };
+
+    let response = await send('timer:start', payload);
     let forced = false;
 
     if (!response.ok && response.error && response.error.code === 'SESSION_ACTIVE') {
@@ -552,7 +616,7 @@ async function onStart() {
       );
       if (!confirmed) return;
       forced = true;
-      response = await send('timer:start', { durationMs: duration, force: true });
+      response = await send('timer:start', { ...payload, force: true });
     }
 
     if (!response.ok) {
@@ -1103,9 +1167,16 @@ async function refreshDashboard({ pinRight = false } = {}) {
     videosById = new Map(videos.map((video) => [video.videoId, video]));
     channelsById = new Map(channels.map((channel) => [channel.channelId, channel]));
 
+    todayKey = ShadowingUtil.localDateKey();
+    todayPracticedMs = allSessions.reduce((sum, session) => {
+      const key = session.dateKey || ShadowingUtil.localDateKey(session.startedAt);
+      return key === todayKey ? sum + (session.durationMs || 0) : sum;
+    }, 0);
+
     renderStats();
     await refreshHeatmapData({ pinRight });
     renderHistory();
+    renderTimer();
   } catch (error) {
     console.error(error);
     toast('Could not load your practice data.');
@@ -1171,7 +1242,8 @@ async function loadPrefs() {
   try {
     const stored = (await chrome.storage.local.get('prefs')).prefs;
     if (stored) {
-      if (Number(stored.selectedMinutes) === 60) selectedMinutes = 60;
+      const savedGoal = Number(stored.goalMinutes) || Number(stored.selectedMinutes);
+      if (savedGoal === 60) goalMinutes = 60;
       if (Number(stored.heatmapRange) === 12) heatmapRange = 12;
     }
   } catch (error) {
@@ -1182,7 +1254,7 @@ async function loadPrefs() {
 
 function savePrefs() {
   chrome.storage.local.set({
-    prefs: { selectedMinutes, heatmapRange }
+    prefs: { goalMinutes, heatmapRange }
   }).catch(() => {});
 }
 
@@ -1190,7 +1262,15 @@ function savePrefs() {
 /* Events                                                                     */
 /* -------------------------------------------------------------------------- */
 
+async function refreshDayBoundary() {
+  if (ShadowingUtil.localDateKey() === todayKey) return;
+  await loadTodayPracticedMs();
+  renderTimer();
+  await refreshDashboard({ pinRight: false });
+}
+
 const onWindowFocus = debounce(() => {
+  refreshDayBoundary().catch(() => {});
   if (timer.status === 'idle') refreshPreview();
 }, 250);
 
@@ -1204,7 +1284,7 @@ function bindEvents() {
   for (const chip of els.durationChips) {
     chip.addEventListener('click', () => {
       if (timer.status === 'running' || timer.status === 'paused') return;
-      selectedMinutes = Number(chip.dataset.minutes) === 60 ? 60 : 30;
+      goalMinutes = Number(chip.dataset.minutes) === 60 ? 60 : 30;
       savePrefs();
       renderTimer();
     });
@@ -1259,6 +1339,11 @@ function bindEvents() {
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) onWindowFocus();
   });
+
+  // Keep the daily goal in sync if the panel stays open across midnight.
+  setInterval(() => {
+    refreshDayBoundary().catch(() => {});
+  }, 60 * 1000);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1269,6 +1354,7 @@ async function init() {
   els.ringProgress.style.strokeDasharray = String(RING_CIRCUMFERENCE);
 
   await loadPrefs();
+  await loadTodayPracticedMs();
   bindEvents();
 
   const stored = await readTimer();

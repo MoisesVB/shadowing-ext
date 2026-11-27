@@ -10,6 +10,7 @@ a GitHub-style activity heatmap, and a local video history.
 | Surface | Chrome **side panel**, opened by the toolbar icon |
 | Video link | **Auto-capture** the active YouTube tab when Start is pressed |
 | Early stop | Save a **partial session** if active time ≥ 60 s |
+| Daily goal | **30 m / 1 h** of saved practice per local day; each session starts from the remainder |
 | Heatmap | **6M / 1Y toggle**, default 6 months, 1 year scrolls horizontally |
 | Theme | Light only |
 | Stack | Vanilla HTML/CSS/JS, MV3, IndexedDB — no build step, no libraries |
@@ -63,7 +64,7 @@ State in `chrome.storage.local.timer`:
 
 ```js
 {
-  status, durationMs, sessionStartedAt, segmentStartedAt,
+  status, openEnded, durationMs, sessionStartedAt, segmentStartedAt,
   accumulatedMs, endsAt, startedDateKey,
   video: { videoId, url, title, channelId, channelName } | null,
   finishedSessionId, lastCompleted, acknowledged
@@ -72,9 +73,13 @@ State in `chrome.storage.local.timer`:
 
 - Remaining = `durationMs - accumulatedMs - (running ? now - segmentStartedAt : 0)`.
 - **Start** → capture metadata, upsert channel/video/images, create a one-off
-  alarm at `endsAt`, badge shows minutes left.
+  alarm at `endsAt`, badge shows minutes left. The panel asks the worker to run
+  only what is left of today's goal (`goal − today's saved sessions`).
+- **Open-ended extra practice** (`openEnded: true`, `durationMs: 0`) → after the
+  goal is reached, Start runs a count-up stopwatch with no end alarm; it is
+  saved when the user presses Stop & save.
 - **Pause** → fold elapsed into `accumulatedMs`, clear alarms.
-  **Resume** → new segment timestamps and alarm.
+  **Resume** → new segment timestamps and alarm (or a tick alarm only when open).
 - **Stop** → save partial session if ≥ 60 s, reset to idle, panel shows a toast.
 - **Alarm** → save session, notify, swap to the completed icon, badge `✓`.
 - **Missed alarm** (Chrome closed) → reconciled on SW startup and panel open;
@@ -84,9 +89,11 @@ State in `chrome.storage.local.timer`:
 
 ## Panel UI (top → bottom)
 
-1. **Timer** — SVG ring, remaining time in the center, 30m / 1h chips, Start;
-   Pause / Resume + Stop while active; attached-video card with thumbnail,
-   title, channel avatar/name and a refresh button; completed banner.
+1. **Timer** — SVG ring, remaining goal in the center, 30m / 1h goal chips,
+   Start; Pause / Resume + Stop while active; attached-video card with thumbnail,
+   title, channel avatar/name and a refresh button; completed banner. Once the
+   goal is reached the timer shows `00:00` and Start runs open-ended extra
+   practice.
 2. **Stats strip** — total practiced, current streak, sessions count.
 3. **Heatmap** — 27 or 53 weeks (Monday-first), 5 intensity levels
    (1–9, 10–19, 20–39, 40–59, 60+ min), month labels, Mon/Wed/Fri labels,

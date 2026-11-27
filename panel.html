@@ -9,22 +9,6 @@
 </head>
 <body>
   <div class="app">
-    <header class="app-header">
-      <div class="brand">
-        <span class="brand-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="13" r="8"></circle>
-            <path d="M12 9v4l2.4 1.8"></path>
-            <path d="M9.5 2.5h5"></path>
-          </svg>
-        </span>
-        <div class="brand-text">
-          <h1>Shadowing</h1>
-          <p>Practice log</p>
-        </div>
-      </div>
-    </header>
-
     <main class="app-main">
       <section class="card timer-card" id="timerCard" data-status="idle" aria-labelledby="timerHeading">
         <h2 class="sr-only" id="timerHeading">Shadowing timer</h2>
@@ -40,9 +24,9 @@
           </div>
         </div>
 
-        <div class="duration-row" id="durationRow" role="group" aria-label="Session length">
-          <button type="button" class="chip active" data-minutes="30" aria-pressed="true">30 min</button>
-          <button type="button" class="chip" data-minutes="60" aria-pressed="false">1 hour</button>
+        <div class="duration-row" id="durationRow" role="group" aria-label="Daily goal">
+          <button type="button" class="chip active" data-minutes="30" aria-pressed="true">30 min goal</button>
+          <button type="button" class="chip" data-minutes="60" aria-pressed="false">1 hour goal</button>
         </div>
 
         <div class="controls">

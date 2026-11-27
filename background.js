@@ -42,6 +42,7 @@ const GREEN = '#16a34a';
 function defaultTimer() {
   return {
     status: 'idle',
+    openEnded: false,
     durationMs: DEFAULT_DURATION_MS,
     sessionStartedAt: null,
     segmentStartedAt: null,
@@ -60,7 +61,11 @@ function normalizeTimer(state) {
   if (!['idle', 'running', 'paused', 'completed'].includes(next.status)) {
     next.status = 'idle';
   }
-  if (!Number.isFinite(next.durationMs) || next.durationMs <= 0) {
+  if (typeof next.openEnded !== 'boolean') next.openEnded = false;
+  if (next.openEnded) {
+    // Open-ended extra practice has no target duration.
+    next.durationMs = 0;
+  } else if (!Number.isFinite(next.durationMs) || next.durationMs <= 0) {
     next.durationMs = DEFAULT_DURATION_MS;
   }
   if (!Number.isFinite(next.accumulatedMs) || next.accumulatedMs < 0) {
@@ -89,10 +94,12 @@ function elapsedMs(state, now = Date.now()) {
   const segment = state.status === 'running' && Number.isFinite(state.segmentStartedAt)
     ? Math.max(0, now - state.segmentStartedAt)
     : 0;
-  return Math.min(state.durationMs, state.accumulatedMs + segment);
+  const total = state.accumulatedMs + segment;
+  return state.openEnded ? total : Math.min(state.durationMs, total);
 }
 
 function remainingMs(state, now = Date.now()) {
+  if (state.openEnded) return Infinity;
   return Math.max(0, state.durationMs - elapsedMs(state, now));
 }
 
@@ -122,16 +129,26 @@ function syncAction(state) {
     safeAction('setIcon', { path: isDone ? ICON_DONE : ICON_IDLE });
 
     if (state.status === 'running') {
-      const minutes = Math.max(1, Math.ceil(remainingMs(state) / 60000));
-      safeAction('setBadgeText', { text: String(minutes) });
-      safeAction('setBadgeBackgroundColor', { color: ACCENT });
-      safeAction('setBadgeTextColor', { color: '#ffffff' });
-      safeAction('setTitle', { title: `Shadowing — ${minutes} min left` });
+      if (state.openEnded) {
+        const minutes = Math.max(1, Math.ceil(elapsedMs(state) / 60000));
+        safeAction('setBadgeText', { text: String(minutes) });
+        safeAction('setBadgeBackgroundColor', { color: ACCENT });
+        safeAction('setBadgeTextColor', { color: '#ffffff' });
+        safeAction('setTitle', { title: `Shadowing — ${minutes} min of extra practice` });
+      } else {
+        const minutes = Math.max(1, Math.ceil(remainingMs(state) / 60000));
+        safeAction('setBadgeText', { text: String(minutes) });
+        safeAction('setBadgeBackgroundColor', { color: ACCENT });
+        safeAction('setBadgeTextColor', { color: '#ffffff' });
+        safeAction('setTitle', { title: `Shadowing — ${minutes} min left` });
+      }
     } else if (state.status === 'paused') {
       safeAction('setBadgeText', { text: 'II' });
       safeAction('setBadgeBackgroundColor', { color: AMBER });
       safeAction('setBadgeTextColor', { color: '#ffffff' });
-      safeAction('setTitle', { title: 'Shadowing — paused' });
+      safeAction('setTitle', {
+        title: state.openEnded ? 'Shadowing — paused (extra practice)' : 'Shadowing — paused'
+      });
     } else if (isDone) {
       safeAction('setBadgeText', { text: '✓' });
       safeAction('setBadgeBackgroundColor', { color: GREEN });
@@ -659,6 +676,8 @@ async function notifyCompletion(state) {
 async function doFinishTimer({ notify = true } = {}) {
   const state = await getTimer();
   if (state.status !== 'running' && state.status !== 'paused') return state;
+  // Open-ended extra practice only ends when the user presses Stop & save.
+  if (state.openEnded) return state;
 
   const now = Date.now();
   const remaining = remainingMs(state, now);
@@ -744,7 +763,7 @@ async function stopActiveSession({ save = true } = {}) {
 
   const idle = {
     ...defaultTimer(),
-    durationMs: state.durationMs,
+    durationMs: state.openEnded ? DEFAULT_DURATION_MS : state.durationMs,
     acknowledged: true
   };
 
@@ -755,7 +774,7 @@ async function stopActiveSession({ save = true } = {}) {
   return { state: idle, durationMs, saved };
 }
 
-async function handleStart({ durationMs, force = false } = {}) {
+async function handleStart({ durationMs, openEnded = false, force = false } = {}) {
   let state = await getTimer();
 
   if (state.status === 'running' || state.status === 'paused') {
@@ -768,6 +787,7 @@ async function handleStart({ durationMs, force = false } = {}) {
     state = await getTimer();
   }
 
+  const open = !!openEnded;
   const requested = Number(durationMs);
   const duration = Number.isFinite(requested) && requested >= MIN_DURATION_MS && requested <= MAX_DURATION_MS
     ? Math.round(requested)
@@ -791,11 +811,12 @@ async function handleStart({ durationMs, force = false } = {}) {
   const now = Date.now();
   const next = {
     status: 'running',
-    durationMs: duration,
+    openEnded: open,
+    durationMs: open ? 0 : duration,
     sessionStartedAt: now,
     segmentStartedAt: now,
     accumulatedMs: 0,
-    endsAt: now + duration,
+    endsAt: open ? null : now + duration,
     startedDateKey: ShadowingUtil.localDateKey(new Date(now)),
     video: video
       ? {
@@ -812,7 +833,11 @@ async function handleStart({ durationMs, force = false } = {}) {
   };
 
   await setTimer(next);
-  chrome.alarms.create(TIMER_ALARM, { when: next.endsAt });
+  if (open) {
+    chrome.alarms.clear(TIMER_ALARM);
+  } else {
+    chrome.alarms.create(TIMER_ALARM, { when: next.endsAt });
+  }
   chrome.alarms.create(TICK_ALARM, { periodInMinutes: 1 });
   await syncAction(next);
   return next;
@@ -823,7 +848,7 @@ async function handlePause() {
   if (state.status !== 'running') return state;
 
   const now = Date.now();
-  if (remainingMs(state, now) <= 0) {
+  if (!state.openEnded && remainingMs(state, now) <= 0) {
     return finishTimer();
   }
 
@@ -846,12 +871,26 @@ async function handleResume() {
   const state = await getTimer();
   if (state.status !== 'paused') return state;
 
+  const now = Date.now();
+  if (state.openEnded) {
+    const running = {
+      ...state,
+      status: 'running',
+      segmentStartedAt: now,
+      endsAt: null
+    };
+    await setTimer(running);
+    chrome.alarms.clear(TIMER_ALARM);
+    chrome.alarms.create(TICK_ALARM, { periodInMinutes: 1 });
+    await syncAction(running);
+    return running;
+  }
+
   const remaining = remainingMs(state);
   if (remaining <= 0) {
     return finishTimer();
   }
 
-  const now = Date.now();
   const running = {
     ...state,
     status: 'running',
@@ -913,21 +952,27 @@ async function doReconcileTimer() {
   const now = Date.now();
 
   if (state.status === 'running') {
-    if (!Number.isFinite(state.endsAt)) {
-      const remaining = remainingMs(state, now);
-      state = {
-        ...state,
-        endsAt: now + remaining
-      };
-      await setTimer(state);
-    }
-
-    if (remainingMs(state, now) <= 0) {
-      await finishTimer();
-    } else {
-      chrome.alarms.create(TIMER_ALARM, { when: state.endsAt });
+    if (state.openEnded) {
+      chrome.alarms.clear(TIMER_ALARM);
       chrome.alarms.create(TICK_ALARM, { periodInMinutes: 1 });
       await syncAction(state);
+    } else {
+      if (!Number.isFinite(state.endsAt)) {
+        const remaining = remainingMs(state, now);
+        state = {
+          ...state,
+          endsAt: now + remaining
+        };
+        await setTimer(state);
+      }
+
+      if (remainingMs(state, now) <= 0) {
+        await finishTimer();
+      } else {
+        chrome.alarms.create(TIMER_ALARM, { when: state.endsAt });
+        chrome.alarms.create(TICK_ALARM, { periodInMinutes: 1 });
+        await syncAction(state);
+      }
     }
   } else {
     await syncAction(state);
