@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light">
+  <title>Microphone access · Shadowing Timer</title>
+  <link rel="stylesheet" href="panel.css">
+</head>
+<body class="permission-page">
+  <main class="permission-card">
+    <div class="permission-icon" aria-hidden="true">🎙️</div>
+    <h1>Allow microphone access</h1>
+    <p>
+      Shadowing Timer needs your microphone to record voice takes. Chrome does not
+      show this prompt inside the side panel, so please allow it here once.
+    </p>
+    <button type="button" class="btn btn-primary" id="allowBtn">Allow microphone</button>
+    <p class="permission-status" id="permissionStatus" role="status" aria-live="polite"></p>
+    <p class="permission-note">
+      The microphone is only active while you are recording a take. Recordings stay
+      on this device. You can close this tab after allowing access.
+    </p>
+    <button type="button" class="link-btn permission-close" id="closeBtn">Close tab</button>
+  </main>
+  <script src="mic-permission.js"></script>
+</body>
+</html>

@@ -24,6 +24,27 @@
           </div>
         </div>
 
+        <div class="record-row hidden" id="recordRow">
+          <button type="button" class="record-btn" id="recordBtn" aria-pressed="false" aria-label="Record your voice" disabled>
+            <span class="record-dot" aria-hidden="true"></span>
+            <span class="record-btn-label" id="recordBtnLabel">Record</span>
+          </button>
+          <div class="record-status">
+            <span class="record-time" id="recordTime" hidden>00:00</span>
+            <span class="record-note" id="recordNote">Record your voice while the timer runs</span>
+          </div>
+        </div>
+
+        <div class="take-card hidden" id="lastTakeCard">
+          <button type="button" class="take-play take-play-lg" id="lastTakePlayBtn" aria-pressed="false" aria-label="Play last take">▶</button>
+          <div class="take-body">
+            <span class="take-label" id="lastTakeLabel">Last take</span>
+            <span class="take-detail" id="lastTakeDetail"></span>
+          </div>
+          <button type="button" class="icon-btn danger" id="deleteTakeBtn" title="Delete recording" aria-label="Delete last take">✕</button>
+          <audio id="lastTakeAudio" preload="metadata" hidden aria-label="Last take playback"></audio>
+        </div>
+
         <div class="duration-row" id="durationRow" role="group" aria-label="Daily goal">
           <button type="button" class="chip active" data-minutes="30" aria-pressed="true">30 min goal</button>
           <button type="button" class="chip" data-minutes="60" aria-pressed="false">1 hour goal</button>
@@ -115,6 +136,7 @@
           <h2 id="historyHeading">History</h2>
           <span class="section-meta" id="historyCount"></span>
         </div>
+        <audio id="historyAudio" preload="metadata" hidden aria-label="Recording playback"></audio>
         <div class="history-list" id="historyList"></div>
         <button type="button" class="btn btn-ghost hidden" id="loadMoreBtn">Load more</button>
       </section>

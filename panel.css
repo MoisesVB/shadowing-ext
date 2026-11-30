@@ -326,6 +326,144 @@ svg {
   min-height: 17px;
 }
 
+/* ---------------------------------------------------------------- recording */
+
+.record-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 2px 0 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 12px;
+  background: var(--surface-soft);
+}
+
+.record-row.is-recording {
+  border-color: #fecaca;
+  background: #fff7f7;
+}
+
+.record-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  gap: 7px;
+  height: 34px;
+  padding: 0 13px;
+  border: 1px solid #fecaca;
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--danger);
+  font-size: 12px;
+  font-weight: 700;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.record-btn:hover:not(:disabled) {
+  background: var(--danger-soft);
+}
+
+.record-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.record-btn:focus-visible {
+  outline: 2px solid #fca5a5;
+  outline-offset: 2px;
+}
+
+.record-dot {
+  display: inline-block;
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--danger);
+}
+
+.record-btn.recording {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+
+.record-btn.recording .record-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: #fff;
+  animation: recordPulse 1.1s ease-in-out infinite;
+}
+
+@keyframes recordPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.record-status {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.record-time {
+  font-size: 13px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  color: var(--danger);
+  line-height: 1.2;
+}
+
+.record-note {
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+.take-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.take-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1;
+  min-width: 0;
+}
+
+.take-label {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.take-detail {
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* -------------------------------------------------------------- video card */
 
 .video-card {
@@ -720,6 +858,164 @@ svg {
 .legend i.l4 { background: var(--hm-l4); }
 .legend i.l5 { background: var(--hm-l5); }
 
+/* --------------------------------------------------------- voice takes */
+
+.session-block {
+  padding: 7px 0;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.session-block:last-child {
+  border-bottom: 0;
+  padding-bottom: 2px;
+}
+
+.session-takes {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 3px 0 2px 86px;
+  padding-top: 3px;
+  border-top: 1px dashed var(--border-soft);
+}
+
+.session-take {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 0;
+  cursor: pointer;
+}
+
+.session-take + .session-take {
+  border-top: 1px solid var(--border-soft);
+}
+
+.take-play {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--accent-strong);
+  font-size: 9px;
+  line-height: 1;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.take-play:hover {
+  background: var(--accent-soft);
+  border-color: #c7cdf8;
+}
+
+.take-play.playing {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.take-play-lg {
+  width: 32px;
+  height: 32px;
+  font-size: 10.5px;
+}
+
+.session-take-when {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.take-duration {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-size: 9.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.session-take .icon-btn {
+  width: 22px;
+  height: 22px;
+  font-size: 12px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.session-take:hover .icon-btn,
+.session-take:focus-within .icon-btn {
+  opacity: 1;
+}
+
+.take-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  height: 16px;
+  padding: 0 5px;
+  border: 1px solid #e0e4f7;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.take-badge-icon {
+  width: 10px;
+  height: 10px;
+  fill: currentColor;
+  opacity: 0.75;
+}
+
+.take-badge-count {
+  min-width: 7px;
+  text-align: center;
+}
+
+.take-badge-chevron {
+  width: 4px;
+  height: 4px;
+  margin-top: -2px;
+  border-right: 1.2px solid currentColor;
+  border-bottom: 1.2px solid currentColor;
+  opacity: 0.75;
+  transform: rotate(-45deg);
+  transition: transform 0.15s ease, margin-top 0.15s ease;
+}
+
+.take-badge.expanded .take-badge-chevron {
+  margin-top: 2px;
+  transform: rotate(45deg);
+}
+
+.take-badge:hover {
+  background: #e5eaff;
+  border-color: #c7cdf8;
+}
+
+.duration-pill.live {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
 /* ----------------------------------------------------------------- history */
 
 .history-card {
@@ -754,13 +1050,6 @@ svg {
   grid-template-columns: 76px minmax(0, 1fr) auto;
   align-items: center;
   gap: 10px;
-  padding: 7px 0;
-  border-bottom: 1px solid var(--border-soft);
-}
-
-.session:last-child {
-  border-bottom: 0;
-  padding-bottom: 2px;
 }
 
 .session-thumb {
@@ -820,11 +1109,12 @@ svg {
 .session-meta {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   margin-top: 3px;
   min-width: 0;
   font-size: 10.5px;
   color: var(--muted);
+  white-space: nowrap;
 }
 
 .session-channel {
@@ -1032,6 +1322,74 @@ svg {
   font-size: 12px;
 }
 
+/* ------------------------------------------------------- microphone permission */
+
+.permission-page {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  padding: 24px 16px;
+  background: var(--bg);
+}
+
+.permission-card {
+  width: 100%;
+  max-width: 440px;
+  padding: 26px 24px 20px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  text-align: center;
+}
+
+.permission-icon {
+  margin-bottom: 8px;
+  font-size: 34px;
+  line-height: 1;
+}
+
+.permission-card h1 {
+  margin-bottom: 8px;
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.permission-card p {
+  margin-bottom: 16px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.permission-card .btn {
+  width: 100%;
+}
+
+.permission-status {
+  min-height: 18px;
+  margin: 10px 0 0 !important;
+  font-size: 11.5px !important;
+  font-weight: 600;
+  line-height: 1.45 !important;
+}
+
+.permission-status[data-state="pending"] { color: var(--muted); }
+.permission-status[data-state="ok"] { color: var(--success); }
+.permission-status[data-state="error"] { color: var(--danger); }
+
+.permission-note {
+  margin: 0 !important;
+  font-size: 10.5px !important;
+  color: var(--faint) !important;
+}
+
+.permission-close {
+  margin-top: 10px;
+}
+
 /* --------------------------------------------------------------- responsive */
 
 @media (max-width: 360px) {
@@ -1061,10 +1419,24 @@ svg {
   .session-side .icon-btn {
     opacity: 1;
   }
+
+  .record-row {
+    gap: 8px;
+    padding: 7px 8px;
+  }
+
+  .record-btn {
+    padding: 0 11px;
+  }
+
+  .session-takes {
+    margin-left: 70px;
+  }
 }
 
 @media (hover: none) {
-  .session-side .icon-btn {
+  .session-side .icon-btn,
+  .session-take .icon-btn {
     opacity: 1;
   }
 }

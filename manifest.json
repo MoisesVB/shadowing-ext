@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Shadowing Timer",
-  "version": "1.0.0",
-  "description": "Track YouTube shadowing sessions with a timer, a practice heatmap, and a local video history.",
+  "version": "1.1.0",
+  "description": "Track YouTube shadowing sessions with a timer, voice takes, a practice heatmap, and a local video history.",
   "minimum_chrome_version": "114",
   "permissions": [
     "sidePanel",

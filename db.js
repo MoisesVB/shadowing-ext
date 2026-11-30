@@ -2,9 +2,11 @@
  * Local IndexedDB storage for the Shadowing Timer extension.
  *
  * Stores:
- *   channels  keyPath channelId
- *   videos    keyPath videoId, indexes channelId / lastPracticedAt
- *   sessions  keyPath id (autoIncrement), indexes dateKey / videoId / startedAt
+ *   channels    keyPath channelId
+ *   videos      keyPath videoId, indexes channelId / lastPracticedAt
+ *   sessions    keyPath id (autoIncrement), indexes dateKey / videoId / startedAt
+ *   recordings  keyPath id (autoIncrement), indexes videoId / dateKey / startedAt /
+ *               sessionStartedAt
  *
  * Loaded by the service worker (importScripts) and by the side panel.
  * Exposes a single global: ShadowingDB.
@@ -13,8 +15,8 @@
   'use strict';
 
   const DB_NAME = 'ShadowingDB';
-  const DB_VERSION = 1;
-  const STORE_NAMES = ['channels', 'videos', 'sessions'];
+  const DB_VERSION = 2;
+  const STORE_NAMES = ['channels', 'videos', 'sessions', 'recordings'];
 
   let dbPromise = null;
 
@@ -48,6 +50,16 @@
           sessions.createIndex('dateKey', 'dateKey', { unique: false });
           sessions.createIndex('videoId', 'videoId', { unique: false });
           sessions.createIndex('startedAt', 'startedAt', { unique: false });
+        }
+        if (!db.objectStoreNames.contains('recordings')) {
+          const recordings = db.createObjectStore('recordings', {
+            keyPath: 'id',
+            autoIncrement: true
+          });
+          recordings.createIndex('videoId', 'videoId', { unique: false });
+          recordings.createIndex('dateKey', 'dateKey', { unique: false });
+          recordings.createIndex('startedAt', 'startedAt', { unique: false });
+          recordings.createIndex('sessionStartedAt', 'sessionStartedAt', { unique: false });
         }
       };
 
@@ -224,6 +236,55 @@
       return withStore('sessions', 'readwrite', (store) => store.delete(id));
     },
 
+    /* -------------------------------------------------------------- recordings */
+
+    async addRecording(recording) {
+      return withStore('recordings', 'readwrite', (store) => store.add(recording));
+    },
+
+    async putRecording(recording) {
+      return withStore('recordings', 'readwrite', (store) => store.put(recording));
+    },
+
+    async getRecording(id) {
+      return withStore('recordings', 'readonly', (store) => store.get(id));
+    },
+
+    async getAllRecordings() {
+      const recordings = await withStore('recordings', 'readonly', (store) => store.getAll());
+      return recordings.sort((a, b) => {
+        const left = a.startedAt || '';
+        const right = b.startedAt || '';
+        if (left !== right) return right.localeCompare(left);
+        return (b.id || 0) - (a.id || 0);
+      });
+    },
+
+    async getRecordingsForVideo(videoId) {
+      if (!videoId) return [];
+      return withStore('recordings', 'readonly', (store) =>
+        store.index('videoId').getAll(videoId)
+      );
+    },
+
+    async getRecordingsForSession(sessionStartedAt) {
+      if (!sessionStartedAt) return [];
+      return withStore('recordings', 'readonly', (store) =>
+        store.index('sessionStartedAt').getAll(sessionStartedAt)
+      );
+    },
+
+    async getRecordingsByDateRange(startKey, endKey) {
+      if (!startKey || !endKey) return [];
+      return withStore('recordings', 'readonly', (store) =>
+        store.index('dateKey').getAll(IDBKeyRange.bound(startKey, endKey))
+      );
+    },
+
+    async deleteRecording(id) {
+      return withStore('recordings', 'readwrite', (store) => store.delete(id));
+    },
+
     async clearAll() {
       for (const name of STORE_NAMES) {
         await withStore(name, 'readwrite', (store) => store.clear());
@@ -233,10 +294,11 @@
     /* ---------------------------------------------------------- export / import */
 
     async exportAll() {
-      const [channels, videos, sessions] = await Promise.all([
+      const [channels, videos, sessions, recordings] = await Promise.all([
         api.getAllChannels(),
         api.getAllVideos(),
-        api.getAllSessions()
+        api.getAllSessions(),
+        api.getAllRecordings()
       ]);
 
       const exportedChannels = [];
@@ -255,13 +317,22 @@
         });
       }
 
+      const exportedRecordings = [];
+      for (const recording of recordings) {
+        exportedRecordings.push({
+          ...recording,
+          audioBlob: recording.audioBlob ? await blobToDataUrl(recording.audioBlob) : null
+        });
+      }
+
       return {
         app: 'shadowing-ext',
-        version: 1,
+        version: 2,
         exportedAt: new Date().toISOString(),
         channels: exportedChannels,
         videos: exportedVideos,
-        sessions
+        sessions,
+        recordings: exportedRecordings
       };
     },
 
@@ -274,6 +345,7 @@
       let channels = 0;
       let videos = 0;
       let sessions = 0;
+      let recordings = 0;
 
       for (const raw of data.channels || []) {
         const channel = { ...raw };
@@ -309,7 +381,23 @@
         sessions++;
       }
 
-      return { channels, videos, sessions };
+      for (const raw of data.recordings || []) {
+        const recording = { ...raw };
+        if (typeof recording.audioBlob === 'string' && recording.audioBlob.startsWith('data:')) {
+          recording.audioBlob = dataUrlToBlob(recording.audioBlob);
+        } else if (typeof recording.audioBlob === 'string') {
+          recording.audioBlob = null;
+        }
+        if (!recording.audioBlob) continue;
+        if (recording.id === undefined || recording.id === null) {
+          await api.addRecording(recording);
+        } else {
+          await api.putRecording(recording);
+        }
+        recordings++;
+      }
+
+      return { channels, videos, sessions, recordings };
     },
 
     blobToDataUrl,

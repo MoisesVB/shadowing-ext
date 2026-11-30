@@ -12,6 +12,8 @@ a GitHub-style activity heatmap, and a local video history.
 | Early stop | Save a **partial session** if active time ≥ 60 s |
 | Daily goal | **30 m / 1 h** of saved practice per local day; each session starts from the remainder |
 | Heatmap | **6M / 1Y toggle**, default 6 months, 1 year scrolls horizontally |
+| Voice takes | **Record / Stop** in the timer card, auto-stop at **30 s**; Opus WebM blobs linked to the session video and shown inside History |
+| Microphone permission | One-time normal tab (`mic-permission.html`) because side panels suppress getUserMedia prompts |
 | Theme | Light only |
 | Stack | Vanilla HTML/CSS/JS, MV3, IndexedDB — no build step, no libraries |
 
@@ -94,19 +96,29 @@ State in `chrome.storage.local.timer`:
    title, channel avatar/name and a refresh button; completed banner. Once the
    goal is reached the timer shows `00:00` and Start runs open-ended extra
    practice.
-2. **Stats strip** — total practiced, current streak, sessions count.
-3. **Heatmap** — 27 or 53 weeks (Monday-first), 5 intensity levels
+2. **Voice recorder** — a Record / Stop toggle under the ring with a live
+   elapsed time and a pulsing indicator. It only appears while the timer is
+   running or paused. Recording auto-stops at 30 seconds. The timer keeps
+   running. After Stop, the take is saved and a **Last take** mini-player
+   appears with play/pause and delete. Starting a new session, stopping the
+   session or the timer completing automatically stops and saves an active take.
+3. **Stats strip** — total practiced, current streak, sessions count.
+4. **Heatmap** — 27 or 53 weeks (Monday-first), 5 intensity levels
    (1–9, 10–19, 20–39, 40–59, 60+ min), month labels, Mon/Wed/Fri labels,
    custom hover/focus tooltip with date, duration and session count,
    6M/1Y toggle.
-4. **History** — grouped by date, newest first: clickable thumbnail, title,
-   channel avatar + name, time, duration; 30 per page with "Load more";
-   delete action; empty state.
+5. **History** — grouped by date, newest first: clickable thumbnail, title,
+   channel avatar + name, time, duration. A compact recordings badge on sessions
+   with takes expands them inline (play, time, duration, delete), hidden by
+   default. The active session appears as a live
+   entry while it has takes; takes from unsaved short sessions appear as a
+   “Session not saved” block. 30 entries per page with "Load more"; delete
+   action; empty state.
 
 Rendering is XSS-safe (`textContent` / DOM construction). Blob URLs are
 revoked when the list re-renders. Images are lazy-loaded.
 
-## Data model (IndexedDB `ShadowingDB`, v1)
+## Data model (IndexedDB `ShadowingDB`, v2)
 
 ```
 channels  (keyPath: channelId)
@@ -119,9 +131,20 @@ videos    (keyPath: videoId, indexes: channelId, lastPracticedAt)
 sessions  (keyPath: id autoIncrement, indexes: dateKey, videoId, startedAt)
   { id, videoId, videoTitle, videoUrl, channelId, channelName,
     startedAt, endedAt, durationMs, dateKey, completed }
+
+recordings (keyPath: id autoIncrement,
+            indexes: videoId, dateKey, startedAt, sessionStartedAt)
+  { id, videoId, videoTitle, videoUrl, channelId, channelName,
+    sessionStartedAt, startedAt, endedAt, durationMs, dateKey,
+    mimeType, sizeBytes, audioBlob }
 ```
 
 - `dateKey` is a local `YYYY-MM-DD` computed at write time.
+- A recording's `sessionStartedAt` matches the saved session's `startedAt`, so
+  the session row can show its take count.
+- Audio is Opus in WebM (about 32 kbps) with a 30-second auto-stop.
+  WebM duration metadata can be missing; the UI displays the stored duration and
+  uses a small seek workaround for playback.
 - Session day attribution uses the **start date** (a session crossing midnight
   counts on the day it started).
 - Blobs are rendered with `URL.createObjectURL` and revoked on re-render.
@@ -130,14 +153,16 @@ sessions  (keyPath: id autoIncrement, indexes: dateKey, videoId, startedAt)
 ## Extras
 
 - Delete a session from history (with confirmation).
-- Export / import all data as JSON with base64 images (like `everything`).
+- Delete a voice take from the last-take card or the session's take list.
+- Export / import all data as JSON with base64 images and audio.
 - Notification click focuses the original YouTube tab (or reopens the video).
 - README with install, usage, permissions and limitations.
 
 ## Not in v1
 
 Auto-pausing the timer when the YouTube video is paused, dark theme, cloud sync,
-multiple videos per session.
+multiple videos per session, recording with the panel closed (offscreen
+document), mixing the YouTube audio into the take, transcription/scoring.
 
 ## Files
 
@@ -148,7 +173,9 @@ db.js           IndexedDB wrapper (channels, videos, sessions, export/import)
 background.js   timer engine, alarms, metadata capture, images, icon/badge/notifications
 panel.html      side panel markup
 panel.css       light theme styles
-panel.js        timer view, heatmap, history, settings
+panel.js        timer view, recorder, recordings, heatmap, history, settings
+mic-permission.html  one-time microphone permission page
+mic-permission.js
 icons/          idle + completed 16/32/48/128 PNGs
 README.md
 PLAN.md
@@ -165,4 +192,17 @@ PLAN.md
 - Non-YouTube tab, Shorts, live/premiere, unavailable video pages.
 - Broken avatar/thumbnail fetch → placeholder, no crash.
 - Heatmap totals match history; crossing midnight attributes to the start date.
-- Export → clear → import restores channels, videos and sessions.
+- Export → clear → import restores channels, videos, sessions and recordings.
+- First Record press with no mic permission → opens the permission tab; after
+  allowing, Record works from the side panel.
+- Record multiple takes in one session; the timer keeps running; a take
+  auto-stops at 30 seconds; Stop saves a take; playback and delete
+  work from the session's expanded take list.
+- Stop & save or let the timer complete while recording → the take is saved
+  automatically and the session row shows its recordings badge.
+- Reopen the panel mid-session → the last take is shown and the live session's
+  takes are still accessible in History.
+- Delete the playing take → the player closes and the session take count updates.
+- A session under one minute with a take → the take appears as “Session not
+  saved” instead of disappearing.
+- Database v1 → v2 upgrade keeps existing sessions and images.

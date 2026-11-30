@@ -2,8 +2,8 @@
  * Shadowing Timer — side panel controller and view.
  *
  * The service worker owns the timer; this page reads the persisted state,
- * renders it, and sends actions. Session history and heatmap data are read
- * directly from IndexedDB.
+ * renders it, and sends actions. Session history, heatmap data and voice takes
+ * are read directly from IndexedDB. Microphone recording runs in this page.
  */
 'use strict';
 
@@ -25,6 +25,15 @@ const DEFAULT_TIMER = {
 const RING_RADIUS = 88;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 const MIN_SESSION_MS = 60 * 1000;
+
+const MIN_RECORDING_MS = 400;
+const MAX_RECORDING_MS = 30 * 1000;
+const AUDIO_MIME_CANDIDATES = [
+  'audio/webm;codecs=opus',
+  'audio/webm',
+  'audio/mp4',
+  'audio/ogg;codecs=opus'
+];
 
 const AVATAR_COLORS = [
   '#6366f1', '#8b5cf6', '#ec4899', '#f59e0b', '#10b981',
@@ -53,6 +62,17 @@ const els = {
   videoAvatar: document.getElementById('videoAvatar'),
   videoAvatarFallback: document.getElementById('videoAvatarFallback'),
   refreshPreviewBtn: document.getElementById('refreshPreviewBtn'),
+  recordRow: document.getElementById('recordRow'),
+  recordBtn: document.getElementById('recordBtn'),
+  recordBtnLabel: document.getElementById('recordBtnLabel'),
+  recordTime: document.getElementById('recordTime'),
+  recordNote: document.getElementById('recordNote'),
+  lastTakeCard: document.getElementById('lastTakeCard'),
+  lastTakeLabel: document.getElementById('lastTakeLabel'),
+  lastTakeDetail: document.getElementById('lastTakeDetail'),
+  lastTakePlayBtn: document.getElementById('lastTakePlayBtn'),
+  lastTakeAudio: document.getElementById('lastTakeAudio'),
+  deleteTakeBtn: document.getElementById('deleteTakeBtn'),
   statTotal: document.getElementById('statTotal'),
   statStreak: document.getElementById('statStreak'),
   statSessions: document.getElementById('statSessions'),
@@ -62,6 +82,7 @@ const els = {
   heatmapGrid: document.getElementById('heatmapGrid'),
   heatmapSummary: document.getElementById('heatmapSummary'),
   rangeButtons: Array.from(document.querySelectorAll('[data-range]')),
+  historyAudio: document.getElementById('historyAudio'),
   historyList: document.getElementById('historyList'),
   historyCount: document.getElementById('historyCount'),
   loadMoreBtn: document.getElementById('loadMoreBtn'),
@@ -103,6 +124,31 @@ let attachedAvatarUrl = null;
 
 /** Object URLs currently used by the history list. */
 let historyUrls = [];
+
+/* Voice recording state. */
+let recordState = 'idle'; // idle | starting | recording | saving
+let recorder = null;
+let recorderStream = null;
+let recorderChunks = [];
+let recorderStartedAt = 0;
+let recorderEndedAt = 0;
+let recorderMimeType = '';
+let recorderContext = null;
+let recorderTickTimer = null;
+let recorderStopPromise = null;
+let recorderStopResolve = null;
+let recorderStopHandling = false;
+let recordStartToken = 0;
+let lastTake = null;
+let lastTakeUrl = null;
+let lastTakeLoadedFor = null;
+
+/** Recordings history. */
+let allRecordings = [];
+let recordingsBySession = new Map(); // session startedAt ISO -> recording[]
+let expandedSessions = new Set();
+let takePlayerId = null;
+let takePlayerUrl = null;
 
 /* -------------------------------------------------------------------------- */
 /* Small helpers                                                              */
@@ -272,6 +318,20 @@ function applyTimerState(next) {
 
   timer = { ...DEFAULT_TIMER, ...(next || {}) };
 
+  const sessionEnded = (previousStatus === 'running' || previousStatus === 'paused')
+    && (timer.status === 'idle' || timer.status === 'completed');
+
+  // A fresh session replaces the previous take shown in the timer card.
+  if (previousStatus === 'idle' && timer.status === 'running') {
+    clearLastTake();
+  }
+
+  // Never leave the microphone on after the session has ended.
+  if (sessionEnded) {
+    cancelPendingRecordStart();
+    if (recordState === 'recording') stopRecording({ reason: 'timer' });
+  }
+
   renderTimer();
 
   if (initializing) return;
@@ -410,6 +470,7 @@ function renderTimer() {
   }
 
   renderVideoCard();
+  renderRecordUi();
   renderHint();
   startTicking();
 }
@@ -588,6 +649,959 @@ async function refreshPreview() {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Voice recording                                                            */
+/* -------------------------------------------------------------------------- */
+
+function micErrorMessage(error) {
+  const name = error && error.name;
+  if (name === 'NotAllowedError' || name === 'SecurityError') {
+    return 'Microphone access is blocked. Allow it for this extension in Chrome settings.';
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return 'No microphone was found.';
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return 'The microphone is already in use by another application.';
+  }
+  return (error && error.message) || 'Could not access the microphone.';
+}
+
+function isMicPermissionError(error) {
+  if (!error) return false;
+  if (error.name === 'NotAllowedError' || error.name === 'SecurityError') return true;
+  const message = String(error.message || '');
+  return /permission|dismissed|denied/i.test(message);
+}
+
+async function micPermissionState() {
+  try {
+    const result = await navigator.permissions.query({ name: 'microphone' });
+    return result.state;
+  } catch (error) {
+    return 'unknown';
+  }
+}
+
+async function openMicPermissionPage() {
+  const url = chrome.runtime.getURL('mic-permission.html');
+  try {
+    if (chrome.tabs && typeof chrome.tabs.create === 'function') {
+      await chrome.tabs.create({ url, active: true });
+      return;
+    }
+  } catch (error) {
+    // Fall through to a normal window.
+  }
+  try {
+    window.open(url, '_blank', 'noopener');
+  } catch (error) {
+    // The toast already tells the user what to do.
+  }
+}
+
+async function acquireMicStream() {
+  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+    const error = new Error('Recording is not supported in this browser.');
+    error.code = 'MIC_UNSUPPORTED';
+    throw error;
+  }
+
+  const state = await micPermissionState();
+  if (state === 'denied') {
+    const error = new Error('Microphone access is blocked. Open chrome://settings/content/microphone and allow Shadowing Timer.');
+    error.code = 'MIC_BLOCKED';
+    throw error;
+  }
+
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1
+      }
+    });
+  } catch (error) {
+    // Chrome often suppresses the permission prompt in a side panel. Send the
+    // user to the dedicated permission page once, then they can press Record
+    // again and the panel will have access.
+    if (state !== 'granted' && isMicPermissionError(error)) {
+      await openMicPermissionPage();
+      const permissionError = new Error('Microphone permission needed.');
+      permissionError.code = 'MIC_PERMISSION';
+      throw permissionError;
+    }
+    throw error;
+  }
+}
+
+function pickAudioMimeType() {
+  if (typeof MediaRecorder === 'undefined'
+      || typeof MediaRecorder.isTypeSupported !== 'function') {
+    return '';
+  }
+  for (const type of AUDIO_MIME_CANDIDATES) {
+    if (MediaRecorder.isTypeSupported(type)) return type;
+  }
+  return '';
+}
+
+function recordingContext() {
+  const video = timer.video || null;
+  return {
+    videoId: video ? video.videoId : null,
+    videoTitle: video ? video.title : null,
+    videoUrl: video ? video.url : null,
+    channelId: video ? video.channelId : null,
+    channelName: video ? video.channelName : null,
+    sessionStartedAt: Number.isFinite(timer.sessionStartedAt)
+      ? new Date(timer.sessionStartedAt).toISOString()
+      : null
+  };
+}
+
+function cancelPendingRecordStart() {
+  recordStartToken++;
+  if (recordState === 'starting') {
+    recordState = 'idle';
+    renderRecordUi();
+  }
+}
+
+function startRecordTicker() {
+  stopRecordTicker();
+  const update = () => {
+    if (recordState !== 'recording') return;
+    const elapsed = Date.now() - recorderStartedAt;
+    els.recordTime.textContent = ShadowingUtil.formatClock(
+      Math.min(elapsed, MAX_RECORDING_MS)
+    );
+    if (elapsed >= MAX_RECORDING_MS) {
+      toast('Recording stopped automatically at 30 seconds.');
+      stopRecording({ reason: 'limit' });
+    }
+  };
+  update();
+  recorderTickTimer = setInterval(update, 250);
+}
+
+function stopRecordTicker() {
+  if (recorderTickTimer) {
+    clearInterval(recorderTickTimer);
+    recorderTickTimer = null;
+  }
+}
+
+function cleanupRecorder() {
+  stopRecordTicker();
+  if (recorderStream) {
+    for (const track of recorderStream.getTracks()) {
+      try {
+        track.stop();
+      } catch (error) {
+        // Ignore.
+      }
+    }
+  }
+  recorderStream = null;
+  recorder = null;
+  recorderChunks = [];
+  recorderContext = null;
+  recorderStartedAt = 0;
+  recorderEndedAt = 0;
+  recorderMimeType = '';
+}
+
+async function startRecording() {
+  if (recordState !== 'idle') return;
+  if (timer.status !== 'running' && timer.status !== 'paused') {
+    toast('Start a session first.');
+    return;
+  }
+  if (typeof MediaRecorder === 'undefined') {
+    toast('Recording is not supported in this browser.');
+    return;
+  }
+
+  const token = ++recordStartToken;
+  recordState = 'starting';
+  renderRecordUi();
+
+  let stream = null;
+  try {
+    stream = await acquireMicStream();
+  } catch (error) {
+    if (token !== recordStartToken) return;
+    recordState = 'idle';
+    renderRecordUi();
+    if (error.code === 'MIC_PERMISSION') {
+      toast('Allow microphone access in the new tab, then press Record again.');
+    } else {
+      toast(micErrorMessage(error));
+    }
+    return;
+  }
+
+  if (token !== recordStartToken) {
+    for (const track of stream.getTracks()) {
+      try {
+        track.stop();
+      } catch (error) {
+        // Ignore.
+      }
+    }
+    return;
+  }
+
+  if (timer.status !== 'running' && timer.status !== 'paused') {
+    for (const track of stream.getTracks()) {
+      try {
+        track.stop();
+      } catch (error) {
+        // Ignore.
+      }
+    }
+    recordState = 'idle';
+    renderRecordUi();
+    toast('The session ended before recording started.');
+    return;
+  }
+
+  const mimeType = pickAudioMimeType();
+  let mediaRecorder = null;
+  try {
+    mediaRecorder = mimeType
+      ? new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 32000 })
+      : new MediaRecorder(stream, { audioBitsPerSecond: 32000 });
+  } catch (error) {
+    console.error('Could not create the recorder.', error);
+    for (const track of stream.getTracks()) {
+      try {
+        track.stop();
+      } catch (stopError) {
+        // Ignore.
+      }
+    }
+    recordState = 'idle';
+    renderRecordUi();
+    toast('Could not start the recorder.');
+    return;
+  }
+
+  recorder = mediaRecorder;
+  recorderStream = stream;
+  recorderChunks = [];
+  recorderStartedAt = Date.now();
+  recorderEndedAt = 0;
+  recorderMimeType = mediaRecorder.mimeType || mimeType || 'audio/webm';
+  recorderContext = recordingContext();
+  recorderStopPromise = null;
+  recorderStopResolve = null;
+  recorderStopHandling = false;
+
+  mediaRecorder.addEventListener('dataavailable', (event) => {
+    if (recorder !== mediaRecorder) return;
+    if (event.data && event.data.size > 0) recorderChunks.push(event.data);
+    // Backup for throttled UI timers: the media pipeline still emits a chunk
+    // every second, so enforce the take cap here too.
+    if (recordState === 'recording' && Date.now() - recorderStartedAt >= MAX_RECORDING_MS) {
+      stopRecording({ reason: 'limit' });
+    }
+  });
+  mediaRecorder.addEventListener('error', (event) => {
+    if (recorder !== mediaRecorder) return;
+    console.error('Recording error.', event.error || event);
+    toast('The recording stopped because of a microphone error.');
+    if (recordState === 'recording') stopRecording({ reason: 'error' });
+  });
+  mediaRecorder.addEventListener('stop', () => {
+    if (recorder !== mediaRecorder) return;
+    handleRecorderStop();
+  });
+
+  // Do not capture the take players through the microphone.
+  if (!els.lastTakeAudio.paused) els.lastTakeAudio.pause();
+  if (!els.historyAudio.paused) els.historyAudio.pause();
+
+  try {
+    mediaRecorder.start(1000);
+  } catch (error) {
+    console.error('Could not start the recorder.', error);
+    cleanupRecorder();
+    recordState = 'idle';
+    renderRecordUi();
+    toast('Could not start the recorder.');
+    return;
+  }
+
+  recordState = 'recording';
+  startRecordTicker();
+  renderRecordUi();
+}
+
+function stopRecording() {
+  if (recordState === 'saving' && recorderStopPromise) return recorderStopPromise;
+  if (recordState !== 'recording' || !recorder) return Promise.resolve(null);
+
+  recordState = 'saving';
+  recorderEndedAt = Date.now();
+  stopRecordTicker();
+  renderRecordUi();
+
+  if (!recorderStopPromise) {
+    recorderStopPromise = new Promise((resolve) => {
+      recorderStopResolve = resolve;
+    });
+  }
+
+  if (recorder.state === 'inactive') {
+    handleRecorderStop();
+  } else {
+    try {
+      recorder.stop();
+    } catch (error) {
+      console.error('Could not stop the recorder.', error);
+      handleRecorderStop();
+    }
+  }
+
+  return recorderStopPromise;
+}
+
+async function handleRecorderStop() {
+  if (recorderStopHandling) return;
+  if (!recorder && recordState !== 'saving' && recordState !== 'recording') return;
+  recorderStopHandling = true;
+
+  const resolveStop = recorderStopResolve;
+  recorderStopResolve = null;
+  recorderStopPromise = null;
+
+  const chunks = recorderChunks.slice();
+  const mimeType = recorderMimeType || 'audio/webm';
+  const startedAt = recorderStartedAt || Date.now();
+  const endedAt = recorderEndedAt || Date.now();
+  const context = recorderContext || {};
+
+  cleanupRecorder();
+
+  const durationMs = Math.max(0, endedAt - startedAt);
+  const blob = new Blob(chunks, { type: mimeType });
+  let saved = null;
+
+  try {
+    if (blob.size === 0) {
+      toast('The recording was empty, so it was not saved.');
+    } else if (durationMs < MIN_RECORDING_MS) {
+      toast('The recording was too short, so it was not saved.');
+    } else {
+      const recording = {
+        videoId: context.videoId || null,
+        videoTitle: context.videoTitle || null,
+        videoUrl: context.videoUrl || null,
+        channelId: context.channelId || null,
+        channelName: context.channelName || null,
+        sessionStartedAt: context.sessionStartedAt || null,
+        startedAt: new Date(startedAt).toISOString(),
+        endedAt: new Date(endedAt).toISOString(),
+        durationMs,
+        dateKey: ShadowingUtil.localDateKey(new Date(startedAt)),
+        mimeType,
+        sizeBytes: blob.size,
+        audioBlob: blob
+      };
+      try {
+        recording.id = await ShadowingDB.addRecording(recording);
+        saved = recording;
+      } catch (error) {
+        console.error('Could not save the recording.', error);
+        toast('Could not save the recording.');
+      }
+    }
+  } catch (error) {
+    console.error('Could not finish the recording.', error);
+    toast('Could not save the recording.');
+  } finally {
+    recorderStopHandling = false;
+    recordState = 'idle';
+    renderRecordUi();
+  }
+
+  if (resolveStop) resolveStop(saved);
+
+  if (saved) {
+    try {
+      setLastTake(saved);
+      toast(`Take saved · ${formatRecordingClock(durationMs)}`);
+    } catch (error) {
+      console.error('Could not show the last take.', error);
+    }
+
+    try {
+      await refreshDashboard({ pinRight: false });
+    } catch (error) {
+      console.error(error);
+    }
+  }
+}
+
+function renderRecordUi() {
+  if (!els.recordBtn) return;
+
+  const sessionActive = timer.status === 'running' || timer.status === 'paused';
+  const isRecording = recordState === 'recording';
+  const isBusy = recordState === 'starting' || recordState === 'saving';
+
+  els.recordRow.classList.toggle('hidden', !sessionActive);
+  els.recordBtn.disabled = isBusy || !sessionActive;
+  els.recordBtn.classList.toggle('recording', isRecording);
+  els.recordBtn.setAttribute('aria-pressed', isRecording ? 'true' : 'false');
+  els.recordBtn.setAttribute('aria-label', isRecording ? 'Stop recording' : 'Record your voice');
+  els.recordRow.classList.toggle('is-recording', isRecording);
+
+  if (isRecording) {
+    els.recordBtnLabel.textContent = 'Stop';
+  } else if (recordState === 'starting') {
+    els.recordBtnLabel.textContent = 'Starting…';
+  } else if (recordState === 'saving') {
+    els.recordBtnLabel.textContent = 'Saving…';
+  } else {
+    els.recordBtnLabel.textContent = 'Record';
+  }
+
+  els.recordTime.hidden = !isRecording;
+  if (isRecording) {
+    els.recordTime.textContent = ShadowingUtil.formatClock(
+      Math.min(Date.now() - recorderStartedAt, MAX_RECORDING_MS)
+    );
+  }
+
+  if (isRecording) {
+    els.recordNote.textContent = 'Recording — auto-stops at 30s · keep panel open';
+  } else if (recordState === 'starting') {
+    els.recordNote.textContent = 'Requesting microphone…';
+  } else if (recordState === 'saving') {
+    els.recordNote.textContent = 'Saving recording…';
+  } else {
+    els.recordNote.textContent = 'Record your voice while the timer runs';
+  }
+
+  els.lastTakeCard.classList.toggle('hidden', !lastTake);
+}
+
+function updateLastTakePlayButton() {
+  if (!els.lastTakePlayBtn) return;
+  const playing = !!lastTake && !els.lastTakeAudio.paused;
+  els.lastTakePlayBtn.textContent = playing ? '❚❚' : '▶';
+  els.lastTakePlayBtn.classList.toggle('playing', playing);
+  els.lastTakePlayBtn.setAttribute('aria-pressed', playing ? 'true' : 'false');
+  const label = playing ? 'Pause last take' : 'Play last take';
+  els.lastTakePlayBtn.title = label;
+  els.lastTakePlayBtn.setAttribute('aria-label', label);
+}
+
+function lastTakeDetailText(recording) {
+  if (!recording) return '';
+  const tookAt = recording.startedAt ? ShadowingUtil.formatTime(recording.startedAt) : '';
+  const duration = formatRecordingClock(recording.durationMs);
+  return tookAt ? `${duration} · ${tookAt}` : duration;
+}
+
+function setLastTake(recording) {
+  if (lastTakeUrl) {
+    els.lastTakeAudio.pause();
+    els.lastTakeAudio.removeAttribute('src');
+    URL.revokeObjectURL(lastTakeUrl);
+    lastTakeUrl = null;
+  }
+
+  lastTake = recording || null;
+  if (lastTake && lastTake.sessionStartedAt) {
+    lastTakeLoadedFor = lastTake.sessionStartedAt;
+  }
+
+  if (!lastTake) {
+    els.lastTakeLabel.textContent = 'Last take';
+    els.lastTakeDetail.textContent = '';
+    els.lastTakeCard.classList.add('hidden');
+    updateLastTakePlayButton();
+    return;
+  }
+
+  lastTakeUrl = URL.createObjectURL(lastTake.audioBlob);
+  els.lastTakeAudio.src = lastTakeUrl;
+  els.lastTakeAudio.load();
+  els.lastTakeLabel.textContent = 'Last take';
+  els.lastTakeDetail.textContent = lastTakeDetailText(lastTake);
+  els.lastTakeCard.classList.remove('hidden');
+  updateLastTakePlayButton();
+}
+
+function clearLastTake() {
+  if (lastTakeUrl) {
+    els.lastTakeAudio.pause();
+    els.lastTakeAudio.removeAttribute('src');
+    URL.revokeObjectURL(lastTakeUrl);
+    lastTakeUrl = null;
+  }
+  lastTake = null;
+  lastTakeLoadedFor = null;
+  els.lastTakeLabel.textContent = 'Last take';
+  els.lastTakeDetail.textContent = '';
+  els.lastTakeCard.classList.add('hidden');
+  updateLastTakePlayButton();
+}
+
+async function loadLastTakeForSession() {
+  if (lastTake) return;
+  if (timer.status !== 'running' && timer.status !== 'paused' && timer.status !== 'completed') return;
+  if (!Number.isFinite(timer.sessionStartedAt)) return;
+
+  const key = new Date(timer.sessionStartedAt).toISOString();
+  if (lastTakeLoadedFor === key) return;
+  lastTakeLoadedFor = key;
+
+  try {
+    const recordings = await ShadowingDB.getRecordingsForSession(key);
+    if (!recordings.length || lastTake) return;
+    recordings.sort((a, b) => {
+      const left = a.startedAt || '';
+      const right = b.startedAt || '';
+      if (left !== right) return right.localeCompare(left);
+      return (b.id || 0) - (a.id || 0);
+    });
+    setLastTake(recordings[0]);
+  } catch (error) {
+    console.warn('Could not load the last take.', error);
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Recordings history                                                         */
+/* -------------------------------------------------------------------------- */
+
+function byStartedAtDesc(a, b) {
+  const left = a.startedAt || '';
+  const right = b.startedAt || '';
+  if (left !== right) return right.localeCompare(left);
+  return (b.id || 0) - (a.id || 0);
+}
+
+function formatRecordingWhen(recording) {
+  const date = new Date(recording.startedAt || Date.now());
+  const includeYear = date.getFullYear() !== new Date().getFullYear();
+  const dateLabel = ShadowingUtil.formatDateShort(
+    recording.dateKey || ShadowingUtil.localDateKey(date),
+    includeYear
+  );
+  const time = recording.startedAt ? ShadowingUtil.formatTime(recording.startedAt) : '';
+  return time ? `${dateLabel} · ${time}` : dateLabel;
+}
+
+/** Rounds to the nearest second so a 30-second take displays as 00:30. */
+function formatRecordingClock(ms) {
+  const totalSeconds = Math.max(1, Math.round((Number(ms) || 0) / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const pad = ShadowingUtil.pad2;
+  return hours > 0
+    ? `${hours}:${pad(minutes)}:${pad(seconds)}`
+    : `${pad(minutes)}:${pad(seconds)}`;
+}
+
+function recordingsBySessionMap(recordings) {
+  const map = new Map();
+  for (const recording of recordings) {
+    if (!recording.sessionStartedAt) continue;
+    if (!map.has(recording.sessionStartedAt)) {
+      map.set(recording.sessionStartedAt, []);
+    }
+    map.get(recording.sessionStartedAt).push(recording);
+  }
+  for (const takes of map.values()) {
+    takes.sort(byStartedAtDesc);
+  }
+  return map;
+}
+
+function activeSessionLike() {
+  if (timer.status !== 'running' && timer.status !== 'paused') return null;
+  if (!Number.isFinite(timer.sessionStartedAt)) return null;
+
+  const startedAt = new Date(timer.sessionStartedAt).toISOString();
+  return {
+    id: null,
+    isActive: true,
+    startedAt,
+    endedAt: null,
+    durationMs: elapsedMs(timer),
+    dateKey: timer.startedDateKey || ShadowingUtil.localDateKey(timer.sessionStartedAt),
+    videoId: timer.video ? timer.video.videoId : null,
+    videoTitle: timer.video ? timer.video.title : null,
+    videoUrl: timer.video ? timer.video.url : null,
+    channelId: timer.video ? timer.video.channelId : null,
+    channelName: timer.video ? timer.video.channelName : null
+  };
+}
+
+/**
+ * Merges saved sessions and their takes into one dated history. Takes made
+ * during a session that was too short to save become their own "not saved"
+ * block instead of disappearing.
+ */
+function buildHistoryEntries() {
+  const sessionStarts = new Set();
+  const entries = [];
+
+  for (const session of allSessions) {
+    if (session.startedAt) sessionStarts.add(session.startedAt);
+    entries.push({
+      type: 'session',
+      startedAt: session.startedAt || '',
+      dateKey: session.dateKey || ShadowingUtil.localDateKey(session.startedAt),
+      session,
+      takes: recordingsBySession.get(session.startedAt) || []
+    });
+  }
+
+  // While the timer is running, its session is not in the database yet. Show a
+  // live entry so takes made during the current session are still accessible.
+  const active = activeSessionLike();
+  if (active && !sessionStarts.has(active.startedAt)) {
+    const takes = recordingsBySession.get(active.startedAt) || [];
+    if (takes.length) {
+      entries.push({
+        type: 'session',
+        startedAt: active.startedAt,
+        dateKey: active.dateKey,
+        session: active,
+        takes
+      });
+      sessionStarts.add(active.startedAt);
+    }
+  }
+
+  const orphanGroups = new Map();
+  for (const recording of allRecordings) {
+    if (recording.sessionStartedAt && sessionStarts.has(recording.sessionStartedAt)) continue;
+    const key = recording.sessionStartedAt
+      || `${recording.dateKey || ShadowingUtil.localDateKey(recording.startedAt)}|${recording.videoId || ''}`;
+    if (!orphanGroups.has(key)) orphanGroups.set(key, []);
+    orphanGroups.get(key).push(recording);
+  }
+
+  for (const recordings of orphanGroups.values()) {
+    recordings.sort(byStartedAtDesc);
+    const first = recordings[0];
+    entries.push({
+      type: 'recording',
+      startedAt: first.sessionStartedAt || first.startedAt || '',
+      dateKey: first.dateKey || ShadowingUtil.localDateKey(first.startedAt),
+      recordings
+    });
+  }
+
+  entries.sort((a, b) => (b.startedAt || '').localeCompare(a.startedAt || ''));
+  return entries;
+}
+
+function buildSessionTakes(takes) {
+  const wrap = document.createElement('div');
+  wrap.className = 'session-takes hidden';
+  for (const recording of takes) {
+    wrap.appendChild(buildSessionTake(recording));
+  }
+  return wrap;
+}
+
+function takeCountLabel(count) {
+  return `${count} recording${count === 1 ? '' : 's'}`;
+}
+
+/** Compact recordings-count pill used to expand a session's takes. */
+function buildTakeBadge(count) {
+  const badge = document.createElement('button');
+  badge.type = 'button';
+  badge.className = 'take-badge';
+  badge.setAttribute('aria-expanded', 'false');
+
+  const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  icon.setAttribute('class', 'take-badge-icon');
+  icon.setAttribute('viewBox', '0 0 12 12');
+  icon.setAttribute('aria-hidden', 'true');
+  for (const [x, y, height] of [[0.6, 4.5, 3], [3.6, 2.5, 7], [6.6, 3.5, 5], [9.6, 5, 2]]) {
+    const bar = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+    bar.setAttribute('x', String(x));
+    bar.setAttribute('y', String(y));
+    bar.setAttribute('width', '1.6');
+    bar.setAttribute('height', String(height));
+    bar.setAttribute('rx', '0.8');
+    icon.appendChild(bar);
+  }
+  badge.appendChild(icon);
+
+  const countEl = document.createElement('span');
+  countEl.className = 'take-badge-count';
+  countEl.textContent = String(count);
+  badge.appendChild(countEl);
+
+  const chevron = document.createElement('span');
+  chevron.className = 'take-badge-chevron';
+  chevron.setAttribute('aria-hidden', 'true');
+  badge.appendChild(chevron);
+
+  setTakeBadgeState(badge, count, false);
+  return badge;
+}
+
+function setTakeBadgeState(badge, count, expanded) {
+  const label = takeCountLabel(count);
+  badge.classList.toggle('expanded', expanded);
+  badge.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+  badge.title = `${expanded ? 'Hide' : 'Show'} ${label}`;
+  badge.setAttribute(
+    'aria-label',
+    `${expanded ? 'Hide' : 'Show'} ${label} for this session`
+  );
+}
+
+function buildSessionTake(recording) {
+  const row = document.createElement('div');
+  row.className = 'session-take';
+  row.dataset.id = String(recording.id);
+
+  const play = document.createElement('button');
+  play.type = 'button';
+  play.className = 'take-play';
+  play.dataset.id = String(recording.id);
+  play.dataset.label = formatRecordingWhen(recording);
+  play.textContent = '▶';
+  play.title = 'Play recording';
+  play.setAttribute('aria-label', `Play recording from ${play.dataset.label}`);
+  play.addEventListener('click', (event) => {
+    event.stopPropagation();
+    toggleTakePlayback(recording);
+  });
+  row.appendChild(play);
+
+  const when = document.createElement('span');
+  when.className = 'session-take-when';
+  when.textContent = recording.startedAt
+    ? ShadowingUtil.formatTime(recording.startedAt)
+    : formatRecordingWhen(recording);
+  row.appendChild(when);
+
+  const duration = document.createElement('span');
+  duration.className = 'take-duration';
+  duration.textContent = formatRecordingClock(recording.durationMs);
+  row.appendChild(duration);
+
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'icon-btn danger';
+  remove.textContent = '✕';
+  remove.title = 'Delete recording';
+  remove.setAttribute('aria-label', `Delete recording from ${formatRecordingWhen(recording)}`);
+  remove.addEventListener('click', (event) => {
+    event.stopPropagation();
+    deleteRecording(recording);
+  });
+  row.appendChild(remove);
+
+  row.addEventListener('click', (event) => {
+    if (event.target.closest && event.target.closest('button')) return;
+    toggleTakePlayback(recording);
+  });
+
+  return row;
+}
+
+function buildOrphanRecordingsBlock(entry) {
+  const block = document.createElement('div');
+  block.className = 'session-block';
+
+  const sample = entry.recordings[0];
+  const url = sessionVideoUrl(sample);
+  const video = sample.videoId ? videosById.get(sample.videoId) : null;
+  const channelId = sample.channelId || (video && video.channelId) || null;
+  const channel = channelId ? channelsById.get(channelId) : null;
+  const channelName = ShadowingUtil.cleanChannelName(
+    (channel && channel.name) || sample.channelName || ''
+  );
+  const title = sample.videoTitle || (video && video.title) || (sample.videoId ? 'Untitled video' : 'Recording');
+  const shownTitle = displayVideoTitle(title, channelName) || title;
+
+  const row = document.createElement('article');
+  row.className = 'session';
+  row.appendChild(buildThumb(sample, url));
+
+  const body = document.createElement('div');
+  body.className = 'session-body';
+
+  if (url) {
+    const titleLink = document.createElement('a');
+    titleLink.className = 'session-title';
+    titleLink.href = url;
+    titleLink.textContent = shownTitle;
+    titleLink.title = title;
+    titleLink.addEventListener('click', (event) => {
+      event.preventDefault();
+      openVideo(url);
+    });
+    body.appendChild(titleLink);
+  } else {
+    const titleText = document.createElement('div');
+    titleText.className = 'session-title';
+    titleText.textContent = shownTitle;
+    body.appendChild(titleText);
+  }
+
+  const meta = document.createElement('div');
+  meta.className = 'session-meta';
+  if (channelName) {
+    const channelChip = document.createElement('span');
+    channelChip.className = 'session-channel';
+    channelChip.appendChild(buildAvatar(channel, channelName));
+    const channelText = document.createElement('span');
+    channelText.textContent = channelName;
+    channelChip.appendChild(channelText);
+    meta.appendChild(channelChip);
+
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    dot.textContent = '·';
+    meta.appendChild(dot);
+  }
+
+  const notSaved = document.createElement('span');
+  notSaved.textContent = 'Session not saved';
+  notSaved.title = 'This take was made during a session shorter than one minute.';
+  meta.appendChild(notSaved);
+
+  const count = entry.recordings.length;
+  const badge = buildTakeBadge(count);
+  meta.appendChild(badge);
+
+  body.appendChild(meta);
+  row.appendChild(body);
+
+  const takes = buildSessionTakes(entry.recordings);
+  const key = `recording:${entry.startedAt || sample.id}`;
+  const expanded = expandedSessions.has(key);
+  takes.classList.toggle('hidden', !expanded);
+  setTakeBadgeState(badge, count, expanded);
+
+  badge.addEventListener('click', (event) => {
+    event.stopPropagation();
+    const isExpanded = takes.classList.toggle('hidden') === false;
+    if (isExpanded) {
+      expandedSessions.add(key);
+    } else {
+      expandedSessions.delete(key);
+      if (takePlayerId != null
+          && entry.recordings.some((recording) => String(recording.id) === String(takePlayerId))) {
+        resetTakePlayer();
+      }
+    }
+    setTakeBadgeState(badge, count, isExpanded);
+  });
+
+  block.appendChild(row);
+  block.appendChild(takes);
+
+  return block;
+}
+
+function updateTakePlayButtons() {
+  if (!els.historyList || !els.historyAudio) return;
+  const playing = takePlayerId != null && !els.historyAudio.paused;
+  for (const button of els.historyList.querySelectorAll('.take-play')) {
+    const active = takePlayerId != null
+      && button.dataset.id === String(takePlayerId);
+    const isPlaying = active && playing;
+    button.textContent = isPlaying ? '❚❚' : '▶';
+    button.classList.toggle('playing', isPlaying);
+    const action = isPlaying ? 'Pause' : 'Play';
+    button.title = `${action} recording`;
+    button.setAttribute(
+      'aria-label',
+      button.dataset.label
+        ? `${action} recording from ${button.dataset.label}`
+        : `${action} recording`
+    );
+  }
+}
+
+function resetTakePlayer() {
+  if (els.historyAudio) {
+    els.historyAudio.pause();
+    els.historyAudio.removeAttribute('src');
+    try {
+      els.historyAudio.load();
+    } catch (error) {
+      // Ignore.
+    }
+  }
+  if (takePlayerUrl) {
+    URL.revokeObjectURL(takePlayerUrl);
+    takePlayerUrl = null;
+  }
+  takePlayerId = null;
+  updateTakePlayButtons();
+}
+
+function setTakeSource(recording) {
+  resetTakePlayer();
+  takePlayerId = recording.id;
+  takePlayerUrl = URL.createObjectURL(recording.audioBlob);
+  els.historyAudio.src = takePlayerUrl;
+  els.historyAudio.load();
+  updateTakePlayButtons();
+}
+
+function toggleTakePlayback(recording) {
+  if (!recording || !recording.audioBlob) return;
+
+  if (String(takePlayerId) === String(recording.id)) {
+    if (els.historyAudio.paused) {
+      els.historyAudio.play().catch(() => {});
+    } else {
+      els.historyAudio.pause();
+    }
+    updateTakePlayButtons();
+    return;
+  }
+
+  setTakeSource(recording);
+  els.historyAudio.play().catch(() => {});
+}
+
+async function deleteRecording(recording) {
+  if (!recording) return;
+  const confirmed = await askConfirm(
+    'Delete this recording?',
+    `${formatRecordingWhen(recording)} · ${formatRecordingClock(recording.durationMs)} will be removed from your recordings.`,
+    'Delete'
+  );
+  if (!confirmed) return;
+
+  try {
+    await ShadowingDB.deleteRecording(recording.id);
+    const wasLastTake = lastTake && String(lastTake.id) === String(recording.id);
+    if (String(takePlayerId) === String(recording.id)) resetTakePlayer();
+    if (wasLastTake) clearLastTake();
+    toast('Recording deleted');
+    await refreshDashboard({ pinRight: false });
+    if (wasLastTake) await loadLastTakeForSession();
+  } catch (error) {
+    console.error(error);
+    toast('Could not delete the recording.');
+  }
+}
+
+/* -------------------------------------------------------------------------- */
 /* Timer actions                                                              */
 /* -------------------------------------------------------------------------- */
 
@@ -615,6 +1629,8 @@ async function onStart() {
         'Save & start'
       );
       if (!confirmed) return;
+      cancelPendingRecordStart();
+      if (recordState === 'recording') await stopRecording({ reason: 'restart' });
       forced = true;
       response = await send('timer:start', { ...payload, force: true });
     }
@@ -648,6 +1664,11 @@ async function onResume() {
 }
 
 async function onStop() {
+  cancelPendingRecordStart();
+  if (recordState === 'recording') {
+    await stopRecording({ reason: 'stop' });
+  }
+
   const response = await send('timer:stop');
   if (!response.ok) {
     toast((response.error && response.error.message) || 'Could not stop the timer.');
@@ -909,13 +1930,13 @@ function openVideo(url) {
   }
 }
 
-function buildAvatar(channel, name) {
+function buildAvatar(channel, name, trackUrl = trackHistoryUrl) {
   const wrap = document.createElement('span');
   wrap.className = 'avatar';
 
   let src = null;
   if (channel && channel.avatarBlob) {
-    src = trackHistoryUrl(URL.createObjectURL(channel.avatarBlob));
+    src = trackUrl(URL.createObjectURL(channel.avatarBlob));
   } else if (channel && channel.avatarUrl) {
     src = channel.avatarUrl;
   }
@@ -987,7 +2008,7 @@ function buildThumb(session, url) {
   return wrap;
 }
 
-function buildSessionRow(session) {
+function buildSessionRow(session, takes = []) {
   const row = document.createElement('article');
   row.className = 'session';
 
@@ -1056,6 +2077,10 @@ function buildSessionRow(session) {
     meta.appendChild(time);
   }
 
+  if (takes.length) {
+    meta.appendChild(buildTakeBadge(takes.length));
+  }
+
   body.appendChild(meta);
   row.appendChild(body);
 
@@ -1064,24 +2089,66 @@ function buildSessionRow(session) {
   side.className = 'session-side';
 
   const pill = document.createElement('span');
-  pill.className = 'duration-pill';
-  pill.textContent = ShadowingUtil.formatDuration(session.durationMs);
+  pill.className = session.isActive ? 'duration-pill live' : 'duration-pill';
+  pill.textContent = session.isActive
+    ? 'live'
+    : ShadowingUtil.formatDuration(session.durationMs);
   side.appendChild(pill);
 
-  const remove = document.createElement('button');
-  remove.type = 'button';
-  remove.className = 'icon-btn danger';
-  remove.textContent = '✕';
-  remove.title = 'Delete session';
-  remove.setAttribute('aria-label', `Delete session: ${title}`);
-  remove.addEventListener('click', (event) => {
-    event.stopPropagation();
-    deleteSession(session);
-  });
-  side.appendChild(remove);
+  if (!session.isActive) {
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'icon-btn danger';
+    remove.textContent = '✕';
+    remove.title = 'Delete session';
+    remove.setAttribute('aria-label', `Delete session: ${title}`);
+    remove.addEventListener('click', (event) => {
+      event.stopPropagation();
+      deleteSession(session);
+    });
+    side.appendChild(remove);
+  }
 
   row.appendChild(side);
   return row;
+}
+
+function buildSessionBlock(entry) {
+  const block = document.createElement('div');
+  block.className = 'session-block';
+
+  const row = buildSessionRow(entry.session, entry.takes);
+  block.appendChild(row);
+
+  if (!entry.takes.length) return block;
+
+  const key = entry.session.startedAt || `session:${entry.session.id}`;
+  const takesEl = buildSessionTakes(entry.takes);
+  const expanded = expandedSessions.has(key);
+  takesEl.classList.toggle('hidden', !expanded);
+  block.appendChild(takesEl);
+
+  const badge = row.querySelector('.take-badge');
+  if (badge) {
+    const count = entry.takes.length;
+    setTakeBadgeState(badge, count, expanded);
+    badge.addEventListener('click', (event) => {
+      event.stopPropagation();
+      const isExpanded = takesEl.classList.toggle('hidden') === false;
+      if (isExpanded) {
+        expandedSessions.add(key);
+      } else {
+        expandedSessions.delete(key);
+        if (takePlayerId != null
+            && entry.takes.some((recording) => String(recording.id) === String(takePlayerId))) {
+          resetTakePlayer();
+        }
+      }
+      setTakeBadgeState(badge, count, isExpanded);
+    });
+  }
+
+  return block;
 }
 
 async function deleteSession(session) {
@@ -1094,6 +2161,9 @@ async function deleteSession(session) {
 
   try {
     await ShadowingDB.deleteSession(session.id);
+    if (session.startedAt) {
+      expandedSessions.delete(session.startedAt);
+    }
     toast('Session deleted');
     await refreshDashboard({ pinRight: false });
   } catch (error) {
@@ -1111,7 +2181,7 @@ function emptyHistoryState() {
   wrap.appendChild(strong);
 
   const text = document.createElement('span');
-  text.textContent = 'Open a YouTube video, start the timer and your practice will show up here.';
+  text.textContent = 'Open a YouTube video, start the timer and press Record; sessions and takes will show up here.';
   wrap.appendChild(text);
 
   return wrap;
@@ -1121,44 +2191,58 @@ function renderHistory() {
   revokeHistoryUrls();
   els.historyList.replaceChildren();
 
-  const total = allSessions.length;
-  els.historyCount.textContent = total
-    ? `${total} session${total === 1 ? '' : 's'}`
-    : '';
+  const entries = buildHistoryEntries();
+  const sessionCount = allSessions.length;
+  const takeCount = allRecordings.length;
+  const parts = [];
+  if (sessionCount) parts.push(`${sessionCount} session${sessionCount === 1 ? '' : 's'}`);
+  if (takeCount) parts.push(`${takeCount} take${takeCount === 1 ? '' : 's'}`);
+  els.historyCount.textContent = parts.join(' · ');
 
-  els.loadMoreBtn.classList.toggle('hidden', total <= historyLimit);
+  els.loadMoreBtn.classList.toggle('hidden', entries.length <= historyLimit);
 
-  if (!total) {
+  if (!entries.length) {
+    resetTakePlayer();
     els.historyList.appendChild(emptyHistoryState());
     return;
+  }
+
+  if (takePlayerId != null
+      && !allRecordings.some((recording) => String(recording.id) === String(takePlayerId))) {
+    resetTakePlayer();
   }
 
   const fragment = document.createDocumentFragment();
   let currentDate = null;
 
-  for (const session of allSessions.slice(0, historyLimit)) {
-    const dateKey = session.dateKey || ShadowingUtil.localDateKey(session.startedAt);
-    if (dateKey !== currentDate) {
-      currentDate = dateKey;
+  for (const entry of entries.slice(0, historyLimit)) {
+    if (entry.dateKey !== currentDate) {
+      currentDate = entry.dateKey;
       const header = document.createElement('div');
       header.className = 'history-date';
-      header.textContent = formatHistoryDate(dateKey);
+      header.textContent = formatHistoryDate(entry.dateKey);
       fragment.appendChild(header);
     }
-    fragment.appendChild(buildSessionRow(session));
+    fragment.appendChild(
+      entry.type === 'session'
+        ? buildSessionBlock(entry)
+        : buildOrphanRecordingsBlock(entry)
+    );
   }
 
   els.historyList.appendChild(fragment);
+  updateTakePlayButtons();
 }
 
 async function refreshDashboard({ pinRight = false } = {}) {
   const token = ++dashboardToken;
 
   try {
-    const [sessions, videos, channels] = await Promise.all([
+    const [sessions, videos, channels, recordings] = await Promise.all([
       ShadowingDB.getAllSessions(),
       ShadowingDB.getAllVideos(),
-      ShadowingDB.getAllChannels()
+      ShadowingDB.getAllChannels(),
+      ShadowingDB.getAllRecordings()
     ]);
 
     if (token !== dashboardToken) return;
@@ -1166,6 +2250,8 @@ async function refreshDashboard({ pinRight = false } = {}) {
     allSessions = sessions;
     videosById = new Map(videos.map((video) => [video.videoId, video]));
     channelsById = new Map(channels.map((channel) => [channel.channelId, channel]));
+    allRecordings = recordings;
+    recordingsBySession = recordingsBySessionMap(recordings);
 
     todayKey = ShadowingUtil.localDateKey();
     todayPracticedMs = allSessions.reduce((sum, session) => {
@@ -1175,6 +2261,7 @@ async function refreshDashboard({ pinRight = false } = {}) {
 
     renderStats();
     await refreshHeatmapData({ pinRight });
+    if (token !== dashboardToken) return;
     renderHistory();
     renderTimer();
   } catch (error) {
@@ -1209,7 +2296,7 @@ async function exportData() {
 async function importData(file) {
   const confirmed = await askConfirm(
     'Import data?',
-    'Channels, videos and sessions with the same IDs will be overwritten. Other data is kept.',
+    'Channels, videos, sessions and recordings with the same IDs will be overwritten. Other data is kept.',
     'Import'
   );
   if (!confirmed) return;
@@ -1218,7 +2305,12 @@ async function importData(file) {
     const text = await file.text();
     const result = await ShadowingDB.importAll(text);
     historyLimit = 30;
-    toast(`Imported ${result.sessions} session${result.sessions === 1 ? '' : 's'}`);
+    expandedSessions.clear();
+    resetTakePlayer();
+    toast(
+      `Imported ${result.sessions} session${result.sessions === 1 ? '' : 's'}`
+      + ` · ${result.recordings || 0} recording${result.recordings === 1 ? '' : 's'}`
+    );
     await refreshDashboard({ pinRight: true });
   } catch (error) {
     console.error(error);
@@ -1280,6 +2372,60 @@ function bindEvents() {
   els.resumeBtn.addEventListener('click', onResume);
   els.stopBtn.addEventListener('click', onStop);
   els.refreshPreviewBtn.addEventListener('click', refreshPreview);
+
+  els.recordBtn.addEventListener('click', () => {
+    if (recordState === 'recording') {
+      stopRecording({ reason: 'manual' }).catch((error) => console.error(error));
+    } else if (recordState === 'idle') {
+      startRecording().catch((error) => console.error(error));
+    }
+  });
+
+  els.lastTakePlayBtn.addEventListener('click', () => {
+    if (!lastTake) return;
+    if (els.lastTakeAudio.paused) {
+      els.lastTakeAudio.play().catch(() => {});
+    } else {
+      els.lastTakeAudio.pause();
+    }
+  });
+  els.deleteTakeBtn.addEventListener('click', () => {
+    if (lastTake) deleteRecording(lastTake);
+  });
+
+  els.lastTakeAudio.addEventListener('play', () => {
+    if (!els.historyAudio.paused) els.historyAudio.pause();
+    updateLastTakePlayButton();
+  });
+  els.lastTakeAudio.addEventListener('pause', updateLastTakePlayButton);
+  els.lastTakeAudio.addEventListener('ended', updateLastTakePlayButton);
+
+  els.historyAudio.addEventListener('play', () => {
+    if (!els.lastTakeAudio.paused) els.lastTakeAudio.pause();
+    updateTakePlayButtons();
+  });
+  els.historyAudio.addEventListener('pause', updateTakePlayButtons);
+  els.historyAudio.addEventListener('ended', updateTakePlayButtons);
+
+  window.addEventListener('pagehide', () => {
+    cancelPendingRecordStart();
+    if (recorder) {
+      try {
+        recorder.stop();
+      } catch (error) {
+        // Ignore.
+      }
+    }
+    if (recorderStream) {
+      for (const track of recorderStream.getTracks()) {
+        try {
+          track.stop();
+        } catch (error) {
+          // Ignore.
+        }
+      }
+    }
+  });
 
   for (const chip of els.durationChips) {
     chip.addEventListener('click', () => {
@@ -1389,7 +2535,8 @@ async function init() {
 
   await Promise.allSettled([
     refreshPreview(),
-    refreshDashboard({ pinRight: true })
+    refreshDashboard({ pinRight: true }),
+    loadLastTakeForSession()
   ]);
 }
 
